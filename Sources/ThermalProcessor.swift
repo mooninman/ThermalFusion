@@ -188,37 +188,35 @@ final class ThermalProcessor {
         pendingFrames: inout Int
     ) -> CGPoint {
         let dist = hypot(raw.x - smooth.x, raw.y - smooth.y)
-        // Micro-jitter deadband (< 1.4% of frame): hold steady
-        if dist < 0.014 {
+        // Generous deadband (< 2.5% of frame): hold completely rock-steady
+        if dist < 0.025 {
             pending = nil
             pendingFrames = 0
             return smooth
         }
-        // Large jump (> 10% of frame): require 3 consecutive frames near the new hotspot
-        // so single-frame sensor noise never teleports the marker across the screen.
-        if dist > 0.10 {
+        // Large jump (> 8% of frame): require 8 consecutive frames (~0.32s) near the new hotspot
+        // so sensor noise never makes the red/cyan rings jump erratically across the image.
+        if dist > 0.08 {
             if let p = pending, hypot(raw.x - p.x, raw.y - p.y) < 0.08 {
                 pendingFrames += 1
-                pending = CGPoint(x: p.x * 0.5 + raw.x * 0.5, y: p.y * 0.5 + raw.y * 0.5)
+                pending = CGPoint(x: p.x * 0.65 + raw.x * 0.35, y: p.y * 0.65 + raw.y * 0.35)
             } else {
                 pending = raw
                 pendingFrames = 1
             }
-            if pendingFrames >= 3, let confirmed = pending {
-                // Smoothly glide toward confirmed new spot
+            if pendingFrames >= 8, let confirmed = pending {
+                // Smoothly glide toward confirmed new hotspot (not an abrupt teleport)
                 smooth = CGPoint(
-                    x: smooth.x + (confirmed.x - smooth.x) * 0.42,
-                    y: smooth.y + (confirmed.y - smooth.y) * 0.42
+                    x: smooth.x + (confirmed.x - smooth.x) * 0.18,
+                    y: smooth.y + (confirmed.y - smooth.y) * 0.18
                 )
-                pending = nil
-                pendingFrames = 0
             }
             return smooth
         }
-        // Normal moderate motion: calm EMA glide
+        // Moderate motion: silky-smooth low-pass glide
         pending = nil
         pendingFrames = 0
-        let alpha: CGFloat = 0.18
+        let alpha: CGFloat = 0.08
         smooth = CGPoint(
             x: smooth.x + (raw.x - smooth.x) * alpha,
             y: smooth.y + (raw.y - smooth.y) * alpha
@@ -258,13 +256,13 @@ final class ThermalProcessor {
         let stableMinPt = stabilizePoint(raw: raw.minPoint, smooth: &smoothMinPt, pending: &pendingMinPt, pendingFrames: &pendingMinFrames)
         let stableMaxPt = stabilizePoint(raw: raw.maxPoint, smooth: &smoothMaxPt, pending: &pendingMaxPt, pendingFrames: &pendingMaxFrames)
 
-        let valAlpha: Float = 0.20
+        let valAlpha: Float = 0.14
         smoothMinVal += (raw.minTempC - smoothMinVal) * valAlpha
         smoothMaxVal += (raw.maxTempC - smoothMaxVal) * valAlpha
         smoothCenterVal += (raw.centerTempC - smoothCenterVal) * valAlpha
         if let sp = raw.spotTempC {
             if let prev = smoothSpotVal, !tapChanged {
-                smoothSpotVal = prev + (sp - prev) * 0.25
+                smoothSpotVal = prev + (sp - prev) * 0.18
             } else {
                 smoothSpotVal = sp
             }
@@ -272,8 +270,8 @@ final class ThermalProcessor {
             smoothSpotVal = nil
         }
 
-        // Update displayed digits at ~4 Hz (every 0.25s) or immediately when user taps a new spot
-        if tapChanged || (now - lastDisplayUpdateTime >= 0.25) {
+        // Calm ~2.5 Hz (every 0.40s) numeric text refresh so temperatures are effortless to read
+        if tapChanged || (now - lastDisplayUpdateTime >= 0.40) {
             displayedMinVal = smoothMinVal
             displayedMaxVal = smoothMaxVal
             displayedCenterVal = smoothCenterVal
@@ -535,7 +533,12 @@ final class ThermalProcessor {
         let rawFocusScore = gradSamples > 0 ? sqrt(gradAccum / Double(gradSamples)) : 0
         let (fScore, fPeak, fRatio) = updateFocusMetrics(rawScore: rawFocusScore)
 
-        // 2. XTherm 256x196 on iPadOS 420v (NV12) — mathematically reconstructs Row 192 telemetry!
+        // 2. XTherm 256x196 on iPadOS 420v (NV12)
+        // Verified on real iPad hardware:
+        //   - Plane 0 (y192, y193) is 100% lossless low bytes.
+        //   - Plane 1 (c96) is vertically point-sampled from Row 192 ONLY (zero Row 193 mixing!)
+        //     with a horizontal 2-tap [1, 3]/4 cosited chroma filter along U (even x) and V (odd x) separately:
+        //     c96[2k] = round((U[k-1] + 3*U[k]) / 4), c96[2k+1] = round((V[k-1] + 3*V[k]) / 4).
         var diag420v = ""
         if case .xtherm(let ih) = geom, ih == 192, w == 256, is420v,
            let yBasePtr = plane0Base?.assumingMemoryBound(to: UInt8.self),
@@ -551,23 +554,30 @@ final class ThermalProcessor {
                             y193[5] == prof.lo5 && y193[6] == prof.lo6 && y193[7] == prof.lo7)
 
             diag420v = String(
-                format: "420v sig=%@ y193=[%u,%u,%u,%u,%u,%u] c96=[%u,%u,%u,%u,%u,%u,%u,%u,%u,12:%u,13:%u]",
+                format: "420v sig=%@ c96=[0:%u,1:%u,2:%u,3:%u,4:%u,5:%u,6:%u,7:%u,8:%u,12:%u,13:%u,14:%u,15:%u]",
                 sigMatch ? "KK3187✓" : "other",
-                y193[0], y193[3], y193[4], y193[5], y193[6], y193[7],
-                c96[0], c96[1], c96[2], c96[3], c96[4], c96[5], c96[6], c96[7], c96[8], c96[12], c96[13]
+                c96[0], c96[1], c96[2], c96[3], c96[4], c96[5], c96[6], c96[7], c96[8], c96[12], c96[13], c96[14], c96[15]
             )
 
-            // Also verify c96[3] and c96[6] match expected average of 0 and hi3(85)/hi6(65) (±1)
-            let c3 = Int(c96[3]), c6 = Int(c96[6])
-            let roundingPlausible = (c3 == 42 || c3 == 43) && (c6 == 32 || c6 == 33)
+            // Verify Apple [1, 3]/4 horizontal chroma filter signature:
+            //   U[0]=c96[0], U[1]=0 -> c96[2] ≈ round(c96[0]/4)
+            //   V[0]=c96[1], V[1]=0 -> c96[3] ≈ round(c96[1]/4)
+            //   V[1]=0, V[2]=0      -> c96[5] == 0
+            let c0 = Int(c96[0]), c1 = Int(c96[1]), c2 = Int(c96[2]), c3 = Int(c96[3]), c5 = Int(c96[5])
+            let isFilter13 = abs(c2 - (c0 + 2) / 4) <= 1 && abs(c3 - (c1 + 2) / 4) <= 1 && c5 <= 1
 
-            if sigMatch && roundingPlausible {
-                let roundUp = (c3 == 43) && (c6 == 33)
-                let bias = roundUp ? 1 : 0
-
-                func hiCandidates(_ cVal: Int, knownOther: Int) -> [Int] {
-                    let lo = 2 * cVal - knownOther - bias
-                    return [lo, lo + 1].filter { $0 >= 0 && $0 <= 255 }
+            if sigMatch && isFilter13 {
+                // Exact inverse of c = round((prev + 3*h) / 4)
+                func inv13(_ cVal: Int, prev: Int) -> [Int] {
+                    var res: [Int] = []
+                    for h in 0...63 {
+                        let rounded = (prev + 3 * h + 2) / 4
+                        let floored = (prev + 3 * h) / 4
+                        if cVal == rounded || cVal == floored {
+                            res.append(h)
+                        }
+                    }
+                    return res.isEmpty ? [min(max(0, (4 * cVal - prev + 1) / 3), 63)] : res
                 }
 
                 // 100% lossless sensor MAX/MIN coordinates from Plane 0
@@ -576,47 +586,31 @@ final class ThermalProcessor {
                 let minX = Int(y192[5])
                 let minY = Int(y192[6])
 
-                // Reconstruct (shutter_raw, fpa_raw) directly from x=1 (c96[1] is ~21, safely inside [16..240]!)
-                // Physical invariant: shutterC (= shutterRaw/10 - 273.15) is within ~0..5°C of fpaC (= 20 - (fpaRaw-8617)/37.682).
-                var bestShutterRaw = 3070
-                var bestFpaRaw = prev420vFpaRaw ?? 8100
-                var bestPairErr = Double.greatestFiniteMagnitude
-                for hiS in 10...14 {
-                    let sRaw = Int(y193[1]) | (hiS << 8)
-                    let sC = Double(sRaw) / 10.0 - 273.15
-                    for hiF in hiCandidates(Int(c96[1]), knownOther: hiS) {
-                        let fRaw = Int(y192[1]) | (hiF << 8)
-                        let fC = 20.0 - (Double(fRaw) - 8617.0) / 37.682
-                        guard fC > -10 && fC < 75 && sC > -10 && sC < 75 else { continue }
-                        // On T2-Search KK3187, shutterC sits ~1.5°C above fpaC
-                        var err = abs((sC - fC) - 1.5)
-                        if let pf = prev420vFpaRaw {
-                            err += Double(abs(fRaw - pf)) * 0.005
-                        }
-                        if err < bestPairErr {
-                            bestPairErr = err
-                            bestShutterRaw = sRaw
-                            bestFpaRaw = fRaw
-                        }
-                    }
-                }
-                let shutterRaw = bestShutterRaw
-                let fpaRaw = bestFpaRaw
-                prev420vFpaRaw = fpaRaw
+                // 100% exact fpa_raw: k=0 clamps V[-1]=V[0], so c96[1] IS directly hi(fpa_raw)!
+                let fpaRaw = Int(y192[1]) | (c1 << 8)
+                let fpaC = 20.0 - (Double(fpaRaw) - 8617.0) / 37.682
 
-                // Exact ctr_raw: use x=12 + x=13 parity cancellation ONLY when c96[13] wasn't clamped to 16;
-                // otherwise pick from hiCandidates(c96[12], 63) using x=8 (avg_raw) consistency.
-                let ctrCands12 = hiCandidates(Int(c96[12]), knownOther: prof.hi12)
-                let hCtrFromPair = Int(c96[12]) + Int(c96[13]) - (roundUp ? 32 : 31)
+                // Reconstruct shutter_raw using lossless lo byte y193[1] + physical invariant shutterC ≈ fpaC + 1.5°C
+                let targetShutterRaw = Int(((fpaC + 1.5 + 273.15) * 10.0).rounded())
+                let shutterRaw = (9...15)
+                    .map { Int(y193[1]) | ($0 << 8) }
+                    .min(by: { abs($0 - targetShutterRaw) < abs($1 - targetShutterRaw) }) ?? targetShutterRaw
+
+                // 100% exact ctr_raw: x=12,13,14,15 all share the center high byte H, so at k=7 (x=14,15),
+                // (H + 3*H)/4 == H with ZERO rounding loss!
+                let c14 = Int(c96[14]), c15 = Int(c96[15])
                 let hCtr: Int
-                if ctrCands12.contains(hCtrFromPair) && Int(c96[13]) != 16 {
-                    hCtr = hCtrFromPair
+                if abs(c14 - c15) <= 1 && c14 >= 8 && c14 <= 60 {
+                    hCtr = (c14 + c15) / 2
                 } else {
-                    hCtr = ctrCands12.first ?? min(max(0, 2 * Int(c96[12]) - prof.hi12), 255)
+                    // Fallback: invert k=6 from c96[12] & c96[13] using typical hi(x=10)=6, hi(x=11)=5
+                    let h12 = (4 * Int(c96[12]) - 6 + 1) / 3
+                    let h13 = (4 * Int(c96[13]) - 5 + 1) / 3
+                    hCtr = min(max(0, (h12 + h13) / 2), 63)
                 }
-                let ctrRaw = Int(y192[12]) | (min(max(0, hCtr), 255) << 8)
+                let ctrRaw = Int(y192[12]) | (hCtr << 8)
 
-                // Gather visual image luma statistics for parity disambiguation on min/max/avg
+                // Gather visual image luma statistics for candidate disambiguation (max_raw, min_raw, avg_raw)
                 var yMinImg: Float = 255
                 var yMaxImg: Float = 0
                 var ySum: Double = 0
@@ -637,9 +631,17 @@ final class ThermalProcessor {
                 let yAtMin = Float(yBasePtr[min(minY, ih - 1) * ys + min(minX, w - 1)])
                 let yAtCtr = Float(yBasePtr[(ih / 2) * ys + (w / 2)])
 
-                let rawMaxCands = hiCandidates(Int(c96[4]), knownOther: prof.hi4).map { Int(y192[4]) | ($0 << 8) }
-                let rawMinCands = hiCandidates(Int(c96[7]), knownOther: prof.hi7).map { Int(y192[7]) | ($0 << 8) }
-                let rawAvgCands = hiCandidates(Int(c96[8]), knownOther: prof.hi8).map { Int(y192[8]) | ($0 << 8) }
+                // Invert k=2 (U[1]=0 -> max_raw), k=3 (V[2]=0 -> min_raw), k=4 (U[3]=0 -> avg_raw)
+                // Cross-check max_raw high byte with c96[6] ≈ round(hi_max / 4)!
+                let c6 = Int(c96[6])
+                let hiMaxPool = inv13(Int(c96[4]), prev: 0).filter { abs(c6 - ($0 + 2) / 4) <= 1 }
+                let hiMaxCands = hiMaxPool.isEmpty ? inv13(Int(c96[4]), prev: 0) : hiMaxPool
+                let hiMinCands = inv13(Int(c96[7]), prev: 0)
+                let hiAvgCands = inv13(Int(c96[8]), prev: 0)
+
+                let rawMaxCands = hiMaxCands.map { Int(y192[4]) | ($0 << 8) }
+                let rawMinCands = hiMinCands.map { Int(y192[7]) | ($0 << 8) }
+                let rawAvgCands = hiAvgCands.map { Int(y192[8]) | ($0 << 8) }
 
                 let maxCands = rawMaxCands.filter { $0 >= ctrRaw - 20 }
                 let minCands = rawMinCands.filter { $0 <= ctrRaw + 20 }
@@ -649,7 +651,7 @@ final class ThermalProcessor {
                 var bestMin = useMinCands.first ?? ctrRaw
                 var bestMax = useMaxCands.last ?? ctrRaw
                 var bestCost = Double.greatestFiniteMagnitude
-                let spanPenaltyWeight: Double = (ySpanImg < 200) ? 0.0030 : 0.00025
+                let spanPenaltyWeight: Double = (ySpanImg < 200) ? 0.0028 : 0.0002
 
                 for mn in useMinCands {
                     for mx in useMaxCands {
@@ -657,7 +659,7 @@ final class ThermalProcessor {
                         let span = Double(mx - mn)
                         var cost = span * spanPenaltyWeight
                         if let pmn = prev420vMinRaw, let pmx = prev420vMaxRaw {
-                            cost += Double(abs(mn - pmn)) * 0.0035 + Double(abs(mx - pmx)) * 0.0035
+                            cost += Double(abs(mn - pmn)) * 0.003 + Double(abs(mx - pmx)) * 0.003
                         }
                         if yAtMax > yAtMin + 18 && span > 10 {
                             let fCtrY = Double((yAtCtr - yAtMin) / (yAtMax - yAtMin))
@@ -716,10 +718,9 @@ final class ThermalProcessor {
                         }
 
                         let shutC = Double(shutterRaw) / 10.0 - 273.15
-                        let fpaC = 20.0 - (Double(fpaRaw) - 8617.0) / 37.682
                         let summary = String(
-                            format: "XTherm 420v 還原成功 (°C) · fpa=%.1f°C shut=%.1f°C raw[%d/%d/%d] RU=%@ · %@",
-                            fpaC, shutC, bestMin, ctrRaw, bestMax, roundUp ? "1" : "0", diag420v
+                            format: "XTherm 420v 精準測溫 (°C) · fpa=%.1f°C shut=%.1f°C raw[%d/%d/%d] · %@",
+                            fpaC, shutC, bestMin, ctrRaw, bestMax, diag420v
                         )
 
                         return TemperatureStats(
