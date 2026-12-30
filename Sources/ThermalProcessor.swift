@@ -455,6 +455,58 @@ final class ThermalProcessor {
         return minC + f * (maxC - minC)
     }
 
+    /// Finds the cleanest interior hotspot/coldspot inside an inset ROI (excluding outer lens-heating/vignetting rim)
+    /// using a 3x3 local average so single noisy pixels or self-heated sensor corners (like T2-Search top-right x~254,y~1)
+    /// do not hijack the MAX/MIN markers on low-contrast scenes.
+    private func findInteriorExtrema(
+        width w: Int,
+        height ih: Int,
+        readLuma: (Int, Int) -> Float
+    ) -> (minX: Int, minY: Int, minLum: Float, maxX: Int, maxY: Int, maxLum: Float) {
+        let mx = max(12, w / 16)       // 16 px inset on 256-wide sensor (~6% rim excluded)
+        let my = max(10, ih / 16)      // 12 px inset on 192-tall sensor (~6% rim excluded)
+        let x0 = mx, x1 = max(x0 + 2, w - mx)
+        let y0 = my, y1 = max(y0 + 2, ih - my)
+        let cx = Double(w) * 0.5
+        let cy = Double(ih) * 0.5
+
+        var bestMinLum: Float = 256
+        var bestMaxLum: Float = -1
+        var bestMinX = w / 2, bestMinY = ih / 2
+        var bestMaxX = w / 2, bestMaxY = ih / 2
+        var bestMinDist = Double.greatestFiniteMagnitude
+        var bestMaxDist = Double.greatestFiniteMagnitude
+
+        for y in stride(from: y0, to: y1, by: 2) {
+            for x in stride(from: x0, to: x1, by: 2) {
+                // 3x3 smoothed luma to reject single-pixel noise spikes
+                let lum = (
+                    readLuma(x - 1, y - 1) + readLuma(x, y - 1) + readLuma(x + 1, y - 1) +
+                    readLuma(x - 1, y)     + readLuma(x, y) * 2 + readLuma(x + 1, y) +
+                    readLuma(x - 1, y + 1) + readLuma(x, y + 1) + readLuma(x + 1, y + 1)
+                ) / 10.0
+
+                let dist = hypot(Double(x) - cx, Double(y) - cy)
+
+                if lum > bestMaxLum + 1.2 || (abs(lum - bestMaxLum) <= 1.2 && dist < bestMaxDist) {
+                    if lum > bestMaxLum { bestMaxLum = lum }
+                    bestMaxX = x; bestMaxY = y; bestMaxDist = dist
+                }
+                if lum < bestMinLum - 1.2 || (abs(lum - bestMinLum) <= 1.2 && dist < bestMinDist) {
+                    if lum < bestMinLum { bestMinLum = lum }
+                    bestMinX = x; bestMinY = y; bestMinDist = dist
+                }
+            }
+        }
+        return (bestMinX, bestMinY, bestMinLum, bestMaxX, bestMaxY, bestMaxLum)
+    }
+
+    private func isInsideCleanInterior(x: Int, y: Int, width w: Int, height ih: Int) -> Bool {
+        let mx = max(12, w / 16)
+        let my = max(10, ih / 16)
+        return x >= mx && x < (w - mx) && y >= my && y < (ih - my)
+    }
+
     func extractTemperatureStats(
         from pixelBuffer: CVPixelBuffer,
         tapNormalized: CGPoint?,
@@ -708,6 +760,27 @@ final class ThermalProcessor {
                     }
                     if let minC = lookup(bestMin), let ctrC = lookup(ctrRaw), let maxC = lookup(bestMax),
                        maxX < w, maxY < ih, minX < w, minY < ih {
+                        // Exclude sensor-corner self-heating / lens-vignetting rim (e.g. T2-Search warm top-right (254,1))
+                        var finalMaxX = maxX, finalMaxY = maxY, finalMaxC = maxC
+                        var finalMinX = minX, finalMinY = minY, finalMinC = minC
+                        let maxInRim = !isInsideCleanInterior(x: maxX, y: maxY, width: w, height: ih)
+                        let minInRim = !isInsideCleanInterior(x: minX, y: minY, width: w, height: ih)
+                        if maxInRim || minInRim {
+                            let ext = findInteriorExtrema(width: w, height: ih) { x, y in
+                                Float(yBasePtr[y * ys + x])
+                            }
+                            if maxInRim {
+                                finalMaxX = ext.maxX
+                                finalMaxY = ext.maxY
+                                finalMaxC = interpolateSpotTemp(yTap: ext.maxLum, yMin: yAtMin, yCtr: yAtCtr, yMax: yAtMax, minC: minC, ctrC: ctrC, maxC: maxC)
+                            }
+                            if minInRim {
+                                finalMinX = ext.minX
+                                finalMinY = ext.minY
+                                finalMinC = interpolateSpotTemp(yTap: ext.minLum, yMin: yAtMin, yCtr: yAtCtr, yMax: yAtMax, minC: minC, ctrC: ctrC, maxC: maxC)
+                            }
+                        }
+
                         var spotC: Float? = nil
                         if let tapDisplay = tapNormalized {
                             let rawTap = displayToRaw(tapDisplay, mirror: alignment.mirrorThermal, rotationCW: alignment.thermalRotation)
@@ -718,20 +791,21 @@ final class ThermalProcessor {
                         }
 
                         let shutC = Double(shutterRaw) / 10.0 - 273.15
+                        let rimTag = (maxInRim || minInRim) ? " [已濾除邊角自熱]" : ""
                         let summary = String(
-                            format: "XTherm 420v 精準測溫 (°C) · fpa=%.1f°C shut=%.1f°C raw[%d/%d/%d] · %@",
-                            fpaC, shutC, bestMin, ctrRaw, bestMax, diag420v
+                            format: "XTherm 420v 精準測溫 (°C)%@ · fpa=%.1f°C shut=%.1f°C raw[%d/%d/%d] · %@",
+                            rimTag, fpaC, shutC, bestMin, ctrRaw, bestMax, diag420v
                         )
 
                         return TemperatureStats(
                             hasLiveTracking: true,
                             hasRadiometricData: true,
-                            minTempC: minC,
-                            maxTempC: maxC,
+                            minTempC: finalMinC,
+                            maxTempC: finalMaxC,
                             centerTempC: ctrC,
                             spotTempC: spotC,
-                            minPoint: rawToDisplay(CGPoint(x: CGFloat(minX) / CGFloat(w), y: CGFloat(minY) / CGFloat(ih)), mirror: alignment.mirrorThermal, rotationCW: alignment.thermalRotation),
-                            maxPoint: rawToDisplay(CGPoint(x: CGFloat(maxX) / CGFloat(w), y: CGFloat(maxY) / CGFloat(ih)), mirror: alignment.mirrorThermal, rotationCW: alignment.thermalRotation),
+                            minPoint: rawToDisplay(CGPoint(x: CGFloat(finalMinX) / CGFloat(w), y: CGFloat(finalMinY) / CGFloat(ih)), mirror: alignment.mirrorThermal, rotationCW: alignment.thermalRotation),
+                            maxPoint: rawToDisplay(CGPoint(x: CGFloat(finalMaxX) / CGFloat(w), y: CGFloat(finalMaxY) / CGFloat(ih)), mirror: alignment.mirrorThermal, rotationCW: alignment.thermalRotation),
                             focusScore: fScore,
                             focusPeak: fPeak,
                             focusRatio: fRatio,
@@ -882,21 +956,12 @@ final class ThermalProcessor {
 
         // 5. Visual Fallback (when camera has no radiometric metadata)
         guard plane0Base != nil else { return TemperatureStats() }
-        var minLum: Float = 255
-        var maxLum: Float = 0
-        var minX = w / 2, minY = imgH / 2
-        var maxX = w / 2, maxY = imgH / 2
-
-        let margin = 4
-        let yEnd = max(margin + 1, imgH - margin)
-        let xEnd = max(margin + 1, w - margin)
-        for y in stride(from: margin, to: yEnd, by: 2) {
-            for x in stride(from: margin, to: xEnd, by: 2) {
-                let lum = readVisualLuma(x: x, y: y)
-                if lum < minLum { minLum = lum; minX = x; minY = y }
-                if lum > maxLum { maxLum = lum; maxX = x; maxY = y }
-            }
+        let ext = findInteriorExtrema(width: w, height: imgH) { x, y in
+            readVisualLuma(x: x, y: y)
         }
+        let minLum = ext.minLum, maxLum = ext.maxLum
+        let minX = ext.minX, minY = ext.minY
+        let maxX = ext.maxX, maxY = ext.maxY
 
         let centerLum = readVisualLuma(x: w / 2, y: imgH / 2)
         let toPct: (Float) -> Float = { ($0 / 255.0) * 100.0 }

@@ -10,8 +10,8 @@ settings:
   base:
     SWIFT_VERSION: "5.9"
     TARGETED_DEVICE_FAMILY: "1,2"
-    MARKETING_VERSION: "1.2.2"
-    CURRENT_PROJECT_VERSION: "6"
+    MARKETING_VERSION: "1.2.3"
+    CURRENT_PROJECT_VERSION: "7"
     GENERATE_INFOPLIST_FILE: false
     CODE_SIGNING_ALLOWED: "NO"
     CODE_SIGNING_REQUIRED: "NO"
@@ -28,8 +28,8 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: InfiRay
-        CFBundleShortVersionString: "1.2.2"
-        CFBundleVersion: "6"
+        CFBundleShortVersionString: "1.2.3"
+        CFBundleVersion: "7"
         UILaunchScreen: {}
         NSCameraUsageDescription: "InfiRay 需要相機權限以同時讀取外接 InfiRay 熱成像儀（UVC）與 iPad 內建鏡頭進行融合顯示。"
         NSPhotoLibraryAddUsageDescription: "InfiRay 需要相簿寫入權限以儲存融合熱成像照片。"
