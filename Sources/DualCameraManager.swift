@@ -411,6 +411,10 @@ final class DualCameraManager: NSObject, ObservableObject {
         lastTelemetryDetail = ""
         stateLock.unlock()
 
+        renderQueue.async { [weak self] in
+            self?.processor.resetSmoothing()
+        }
+
         let external = discoverExternalCamera()
         let rear = discoverRearCamera()
         self.rearDevice = rear

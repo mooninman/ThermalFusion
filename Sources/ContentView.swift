@@ -549,7 +549,7 @@ struct ContentView: View {
                     }
                 }
 
-                Section("即時串流與測溫診斷（InfiRay v1.2.0）") {
+                Section("即時串流與測溫診斷（InfiRay v1.2.1）") {
                     diagRow("外接裝置", camera.diagnostics.externalName)
                     diagRow("目前 Session", camera.diagnostics.sessionMode)
                     diagRow("熱像解析度", camera.diagnostics.thermalResolution)

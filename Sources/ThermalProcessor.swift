@@ -17,13 +17,83 @@ final class ThermalProcessor {
     private var xthermCacheKey: XThermCacheKey?
     private var xthermTable: [Float]?
 
-    // Focus sharpness peak tracker (with gentle decay so moving to a new scene re-calibrates automatically)
+    // Exact factory calibration profile verified from InfiRay T2-Search (VID 1514 PID 0001, SN KK3187, FW 2.01.210810)
+    // Used to mathematically invert iPadOS 420v vertical 2:1 chroma averaging on metadata rows 192 & 193.
+    private struct XThermUnitProfile {
+        static let kk3187 = XThermUnitProfile(
+            cal00: 6000,
+            cal01: 0.2346999943,
+            cal02: 31.17900085,
+            cal03: 9.999999747e-06,
+            cal04: 0.005299999844,
+            cal05: 0.5371000171,
+            correction: 0.0,
+            reflectedTemp: 25.0,
+            airTemp: 25.0,
+            humidity: 0.45,
+            emissivity: 0.98,
+            distance: 1.0,
+            // Exact Row 193 high bytes (constant EEPROM bytes) for words 0,3,4,5,6,7,8,12,13
+            hi0: 23, hi3: 85, hi4: 62, hi5: 110, hi6: 65, hi7: 197, hi8: 55, hi12: 63, hi13: 0,
+            // Exact Row 193 low bytes (lossless in 420v Plane 0) used to verify unit signature
+            lo0: 112, lo3: 50, lo4: 112, lo5: 152, lo6: 249, lo7: 172
+        )
+
+        let cal00: UInt16
+        let cal01, cal02, cal03, cal04, cal05: Double
+        let correction, reflectedTemp, airTemp, humidity, emissivity, distance: Double
+        let hi0, hi3, hi4, hi5, hi6, hi7, hi8, hi12, hi13: Int
+        let lo0, lo3, lo4, lo5, lo6, lo7: UInt8
+    }
+
+    // Previous 420v raw counts for temporal continuity disambiguation
+    private var prev420vMinRaw: Int?
+    private var prev420vMaxRaw: Int?
+    private var prev420vFpaRaw: Int?
+
+    // Focus sharpness peak tracker
     private var rollingFocusPeak: Double = 0
     private var smoothedFocusScore: Double = 0
+
+    // Anti-jitter temporal smoothing state for MAX/MIN/Center/Tap markers & temperature readout
+    private var hasSmoothState = false
+    private var smoothMinPt = CGPoint(x: 0.5, y: 0.5)
+    private var smoothMaxPt = CGPoint(x: 0.5, y: 0.5)
+    private var pendingMinPt: CGPoint?
+    private var pendingMinFrames = 0
+    private var pendingMaxPt: CGPoint?
+    private var pendingMaxFrames = 0
+
+    private var smoothMinVal: Float = 0
+    private var smoothMaxVal: Float = 0
+    private var smoothCenterVal: Float = 0
+    private var smoothSpotVal: Float?
+    private var lastTapPoint: CGPoint?
+
+    // Calm ~4 Hz numeric text update gate (coordinates still glide smoothly)
+    private var lastDisplayUpdateTime: CFTimeInterval = 0
+    private var displayedMinVal: Float = 0
+    private var displayedMaxVal: Float = 0
+    private var displayedCenterVal: Float = 0
+    private var displayedSpotVal: Float?
 
     func resetFocusPeak() {
         rollingFocusPeak = 0
         smoothedFocusScore = 0
+    }
+
+    func resetSmoothing() {
+        hasSmoothState = false
+        pendingMinPt = nil
+        pendingMinFrames = 0
+        pendingMaxPt = nil
+        pendingMaxFrames = 0
+        smoothSpotVal = nil
+        displayedSpotVal = nil
+        lastTapPoint = nil
+        prev420vMinRaw = nil
+        prev420vMaxRaw = nil
+        prev420vFpaRaw = nil
     }
 
     // MARK: - Palette 3D LUT
@@ -109,21 +179,131 @@ final class ThermalProcessor {
         return CGPoint(x: min(max(0, u), 1), y: min(max(0, v), 1))
     }
 
+    // MARK: - Anti-Jitter Marker & Readout Stabilization
+
+    private func stabilizePoint(
+        raw: CGPoint,
+        smooth: inout CGPoint,
+        pending: inout CGPoint?,
+        pendingFrames: inout Int
+    ) -> CGPoint {
+        let dist = hypot(raw.x - smooth.x, raw.y - smooth.y)
+        // Micro-jitter deadband (< 1.4% of frame): hold steady
+        if dist < 0.014 {
+            pending = nil
+            pendingFrames = 0
+            return smooth
+        }
+        // Large jump (> 10% of frame): require 3 consecutive frames near the new hotspot
+        // so single-frame sensor noise never teleports the marker across the screen.
+        if dist > 0.10 {
+            if let p = pending, hypot(raw.x - p.x, raw.y - p.y) < 0.08 {
+                pendingFrames += 1
+                pending = CGPoint(x: p.x * 0.5 + raw.x * 0.5, y: p.y * 0.5 + raw.y * 0.5)
+            } else {
+                pending = raw
+                pendingFrames = 1
+            }
+            if pendingFrames >= 3, let confirmed = pending {
+                // Smoothly glide toward confirmed new spot
+                smooth = CGPoint(
+                    x: smooth.x + (confirmed.x - smooth.x) * 0.42,
+                    y: smooth.y + (confirmed.y - smooth.y) * 0.42
+                )
+                pending = nil
+                pendingFrames = 0
+            }
+            return smooth
+        }
+        // Normal moderate motion: calm EMA glide
+        pending = nil
+        pendingFrames = 0
+        let alpha: CGFloat = 0.18
+        smooth = CGPoint(
+            x: smooth.x + (raw.x - smooth.x) * alpha,
+            y: smooth.y + (raw.y - smooth.y) * alpha
+        )
+        return smooth
+    }
+
+    private func stabilizeStats(_ raw: TemperatureStats, tapNormalized: CGPoint?) -> TemperatureStats {
+        guard raw.hasLiveTracking else { return raw }
+
+        let tapChanged: Bool
+        if let t = tapNormalized, let prev = lastTapPoint {
+            tapChanged = hypot(t.x - prev.x, t.y - prev.y) > 0.01
+        } else {
+            tapChanged = (tapNormalized != nil) != (lastTapPoint != nil)
+        }
+        lastTapPoint = tapNormalized
+
+        let now = CACurrentMediaTime()
+
+        if !hasSmoothState {
+            hasSmoothState = true
+            smoothMinPt = raw.minPoint
+            smoothMaxPt = raw.maxPoint
+            smoothMinVal = raw.minTempC
+            smoothMaxVal = raw.maxTempC
+            smoothCenterVal = raw.centerTempC
+            smoothSpotVal = raw.spotTempC
+            displayedMinVal = raw.minTempC
+            displayedMaxVal = raw.maxTempC
+            displayedCenterVal = raw.centerTempC
+            displayedSpotVal = raw.spotTempC
+            lastDisplayUpdateTime = now
+            return raw
+        }
+
+        let stableMinPt = stabilizePoint(raw: raw.minPoint, smooth: &smoothMinPt, pending: &pendingMinPt, pendingFrames: &pendingMinFrames)
+        let stableMaxPt = stabilizePoint(raw: raw.maxPoint, smooth: &smoothMaxPt, pending: &pendingMaxPt, pendingFrames: &pendingMaxFrames)
+
+        let valAlpha: Float = 0.20
+        smoothMinVal += (raw.minTempC - smoothMinVal) * valAlpha
+        smoothMaxVal += (raw.maxTempC - smoothMaxVal) * valAlpha
+        smoothCenterVal += (raw.centerTempC - smoothCenterVal) * valAlpha
+        if let sp = raw.spotTempC {
+            if let prev = smoothSpotVal, !tapChanged {
+                smoothSpotVal = prev + (sp - prev) * 0.25
+            } else {
+                smoothSpotVal = sp
+            }
+        } else {
+            smoothSpotVal = nil
+        }
+
+        // Update displayed digits at ~4 Hz (every 0.25s) or immediately when user taps a new spot
+        if tapChanged || (now - lastDisplayUpdateTime >= 0.25) {
+            displayedMinVal = smoothMinVal
+            displayedMaxVal = smoothMaxVal
+            displayedCenterVal = smoothCenterVal
+            displayedSpotVal = smoothSpotVal
+            lastDisplayUpdateTime = now
+        }
+
+        var out = raw
+        out.minPoint = stableMinPt
+        out.maxPoint = stableMaxPt
+        out.minTempC = displayedMinVal
+        out.maxTempC = displayedMaxVal
+        out.centerTempC = displayedCenterVal
+        out.spotTempC = displayedSpotVal
+        return out
+    }
+
     // MARK: - Stream geometry classification
 
     private enum ThermalGeometry {
-        case xtherm(imageHeight: Int) // e.g. 256x196 (192 + 4 metadata rows), 384x292, 640x516
+        case xtherm(imageHeight: Int) // e.g. 256x196 (192 + 4 metadata rows)
         case tiny1c(imageHeight: Int) // e.g. 256x384 (top 192 visual + bottom 192 uint16 Kelvin*64)
         case standard(imageHeight: Int)
     }
 
     private func classifyGeometry(width w: Int, height h: Int) -> ThermalGeometry {
         if w > 0 && h > 4 {
-            // Check Tiny1-C double height (e.g., 256x384 -> ratio 1.5)
             if abs(Double(h) / Double(w) - 1.5) < 0.05 {
                 return .tiny1c(imageHeight: h / 2)
             }
-            // Check XTherm 4-row metadata layout (256x196, 384x292, 640x516, 240x184)
             if (w == 256 && h == 196) ||
                (w == 384 && h == 292) ||
                (w == 640 && h == 516) ||
@@ -171,7 +351,6 @@ final class ThermalProcessor {
             return cached
         }
 
-        // Sensor constants for 256-wide InfiRay XTherm (default) vs 384/640
         let fpaOffset: Double = (w == 256) ? 8617.0 : (w == 640 ? 6867.0 : 7800.0)
         let fpaDivisor: Double = (w == 256) ? 37.682 : (w == 640 ? 33.8 : 36.0)
         let cal00OffsetBase: Double = (w == 256) ? 170.0 : 390.0
@@ -180,25 +359,25 @@ final class ThermalProcessor {
         let fpaC = 20.0 - (Double(fpaRaw) - fpaOffset) / fpaDivisor
         guard fpaC.isFinite, fpaC > -40, fpaC < 95 else { return nil }
 
-        // Decode V2 & V1 shutter temperature candidates, fall back to FPA if out of plausible range
+        // Prefer V1 shutter temperature (verified on T2-Search SN KK3187: shutterRaw / 10 - 273.15),
+        // falling back to V2 or FPA temperature if V1 is outside plausible operating range.
+        let shutterTempV1 = Double(shutterRaw) / 10.0 - 273.15
         let hiByte = Int((shutterFixRaw >> 8) & 0xFF)
         let shutterFixV2 = Double(hiByte >= 128 ? hiByte - 256 : hiByte) / 10.0
         let shutterValV2: Double = (shutterRaw < 2049)
             ? Double(shutterRaw) * 0.625
             : Double(0xFFF - Int(shutterRaw)) * -0.625
         let shutterTempV2 = (shutterValV2 + 2731.5) / 10.0 - 273.15 + shutterFixV2
-        let shutterTempV1 = Double(shutterRaw) / 10.0 - 273.15
 
         let shutterC: Double
-        if shutterTempV2 > -10 && shutterTempV2 < 75 {
-            shutterC = shutterTempV2
-        } else if shutterTempV1 > -10 && shutterTempV1 < 75 {
+        if shutterTempV1 > -10 && shutterTempV1 < 75 {
             shutterC = shutterTempV1
+        } else if shutterTempV2 > -10 && shutterTempV2 < 75 {
+            shutterC = shutterTempV2
         } else {
             shutterC = fpaC
         }
 
-        // Sanitize uncommitted user-area parameters (uninitialized firmware defaults can be 0 or 0.02)
         let emis = (emissivity.isFinite && emissivity > 0.1 && emissivity <= 1.0) ? emissivity : 0.95
         let air = (airTemp.isFinite && airTemp > -40 && airTemp < 80 && abs(airTemp) > 0.001) ? airTemp : 20.0
         let refl = (reflectedTemp.isFinite && reflectedTemp > -40 && reflectedTemp < 80 && abs(reflectedTemp) > 0.001) ? reflectedTemp : 20.0
@@ -254,13 +433,40 @@ final class ThermalProcessor {
         } else {
             smoothedFocusScore = smoothedFocusScore * 0.65 + rawScore * 0.35
         }
-        // Slowly decay peak (0.3% per frame) so pointing at a new scene re-adapts naturally
         rollingFocusPeak = max(rollingFocusPeak * 0.997, smoothedFocusScore)
         let ratio = (rollingFocusPeak > 1e-5) ? min(1.0, smoothedFocusScore / rollingFocusPeak) : 0
         return (smoothedFocusScore, rollingFocusPeak, ratio)
     }
 
+    /// Piecewise-linear interpolation of tap-spot temperature anchored on (Y_min -> minC, Y_ctr -> ctrC, Y_max -> maxC)
+    private func interpolateSpotTemp(
+        yTap: Float, yMin: Float, yCtr: Float, yMax: Float,
+        minC: Float, ctrC: Float, maxC: Float
+    ) -> Float {
+        if yCtr > yMin + 4 && yMax > yCtr + 4 {
+            if yTap <= yCtr {
+                let f = min(max(0, (yTap - yMin) / max(1, yCtr - yMin)), 1)
+                return minC + f * (ctrC - minC)
+            } else {
+                let f = min(max(0, (yTap - yCtr) / max(1, yMax - yCtr)), 1)
+                return ctrC + f * (maxC - ctrC)
+            }
+        }
+        let span = max(1, yMax - yMin)
+        let f = min(max(0, (yTap - yMin) / span), 1)
+        return minC + f * (maxC - minC)
+    }
+
     func extractTemperatureStats(
+        from pixelBuffer: CVPixelBuffer,
+        tapNormalized: CGPoint?,
+        alignment: AlignmentSnapshot
+    ) -> TemperatureStats {
+        let raw = extractRawTemperatureStats(from: pixelBuffer, tapNormalized: tapNormalized, alignment: alignment)
+        return stabilizeStats(raw, tapNormalized: tapNormalized)
+    }
+
+    private func extractRawTemperatureStats(
         from pixelBuffer: CVPixelBuffer,
         tapNormalized: CGPoint?,
         alignment: AlignmentSnapshot
@@ -275,13 +481,14 @@ final class ThermalProcessor {
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
-        let isPacked2Byte = !CVPixelBufferIsPlanar(pixelBuffer) &&
+        let isPlanar = CVPixelBufferIsPlanar(pixelBuffer)
+        let isPacked2Byte = !isPlanar &&
             (pixelFmt == kCVPixelFormatType_422YpCbCr8 ||
              pixelFmt == kCVPixelFormatType_422YpCbCr8_yuvs ||
              pixelFmt == kCVPixelFormatType_16Gray)
+        let is420v = isPlanar && (pixelFmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                                  pixelFmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
 
-        // Helper: read luma 0..255 at (x, y) from ANY pixel format (yuvs, 2vuy, 420v, 420f, BGRA)
-        let isPlanar = CVPixelBufferIsPlanar(pixelBuffer)
         let plane0Base = isPlanar ? CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) : CVPixelBufferGetBaseAddress(pixelBuffer)
         let plane0BPR = isPlanar ? CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0) : CVPixelBufferGetBytesPerRow(pixelBuffer)
 
@@ -289,13 +496,10 @@ final class ThermalProcessor {
             guard let base = plane0Base else { return 0 }
             let row = base.advanced(by: y * plane0BPR)
             if isPlanar {
-                // 420v / 420f: Plane 0 is 1-byte Y luma
                 return Float(row.load(fromByteOffset: x, as: UInt8.self))
             } else if pixelFmt == kCVPixelFormatType_422YpCbCr8_yuvs {
-                // YUY2 (Y0 U0 Y1 V0): even byte is Y
                 return Float(row.load(fromByteOffset: x * 2, as: UInt8.self))
             } else if pixelFmt == kCVPixelFormatType_422YpCbCr8 {
-                // UYVY (U0 Y0 V0 Y1): odd byte is Y
                 return Float(row.load(fromByteOffset: x * 2 + 1, as: UInt8.self))
             } else if pixelFmt == kCVPixelFormatType_32BGRA {
                 let b = Float(row.load(fromByteOffset: x * 4, as: UInt8.self))
@@ -306,7 +510,7 @@ final class ThermalProcessor {
             return Float(row.load(fromByteOffset: x, as: UInt8.self))
         }
 
-        // 1. Compute real-time manual focus sharpness score (gradient energy in central 60% ROI)
+        // 1. Real-time manual focus sharpness score (central 60% ROI gradient energy)
         let imgH: Int
         switch geom {
         case .xtherm(let ih): imgH = ih
@@ -331,37 +535,256 @@ final class ThermalProcessor {
         let rawFocusScore = gradSamples > 0 ? sqrt(gradAccum / Double(gradSamples)) : 0
         let (fScore, fPeak, fRatio) = updateFocusMetrics(rawScore: rawFocusScore)
 
-        // 2. Try Tiny1-C double-height radiometry (e.g. 256x384)
-        if case .tiny1c(let subH) = geom, isPacked2Byte, let base = plane0Base, plane0BPR >= w * 2 {
-            let startY = h / 2
+        // 2. XTherm 256x196 on iPadOS 420v (NV12) — mathematically reconstructs Row 192 telemetry!
+        var diag420v = ""
+        if case .xtherm(let ih) = geom, ih == 192, w == 256, is420v,
+           let yBasePtr = plane0Base?.assumingMemoryBound(to: UInt8.self),
+           let cBasePtr = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1)?.assumingMemoryBound(to: UInt8.self) {
+            let ys = plane0BPR
+            let cs = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
+            let y192 = yBasePtr.advanced(by: 192 * ys)
+            let y193 = yBasePtr.advanced(by: 193 * ys)
+            let c96 = cBasePtr.advanced(by: 96 * cs)
+
+            let prof = XThermUnitProfile.kk3187
+            let sigMatch = (y193[0] == prof.lo0 && y193[3] == prof.lo3 && y193[4] == prof.lo4 &&
+                            y193[5] == prof.lo5 && y193[6] == prof.lo6 && y193[7] == prof.lo7)
+
+            diag420v = String(
+                format: "420v sig=%@ y193=[%u,%u,%u,%u,%u,%u] c96=[%u,%u,%u,%u,%u,%u,%u,%u,%u,12:%u,13:%u]",
+                sigMatch ? "KK3187✓" : "other",
+                y193[0], y193[3], y193[4], y193[5], y193[6], y193[7],
+                c96[0], c96[1], c96[2], c96[3], c96[4], c96[5], c96[6], c96[7], c96[8], c96[12], c96[13]
+            )
+
+            // Also verify c96[3] and c96[6] match expected average of 0 and hi3(85)/hi6(65) (±1)
+            let c3 = Int(c96[3]), c6 = Int(c96[6])
+            let roundingPlausible = (c3 == 42 || c3 == 43) && (c6 == 32 || c6 == 33)
+
+            if sigMatch && roundingPlausible {
+                let roundUp = (c3 == 43) && (c6 == 33)
+                let bias = roundUp ? 1 : 0
+
+                func hiCandidates(_ cVal: Int, knownOther: Int) -> [Int] {
+                    let lo = 2 * cVal - knownOther - bias
+                    return [lo, lo + 1].filter { $0 >= 0 && $0 <= 255 }
+                }
+
+                // 100% lossless sensor MAX/MIN coordinates from Plane 0
+                let maxX = Int(y192[2])
+                let maxY = Int(y192[3])
+                let minX = Int(y192[5])
+                let minY = Int(y192[6])
+
+                // Reconstruct (shutter_raw, fpa_raw) directly from x=1 (c96[1] is ~21, safely inside [16..240]!)
+                // Physical invariant: shutterC (= shutterRaw/10 - 273.15) is within ~0..5°C of fpaC (= 20 - (fpaRaw-8617)/37.682).
+                var bestShutterRaw = 3070
+                var bestFpaRaw = prev420vFpaRaw ?? 8100
+                var bestPairErr = Double.greatestFiniteMagnitude
+                for hiS in 10...14 {
+                    let sRaw = Int(y193[1]) | (hiS << 8)
+                    let sC = Double(sRaw) / 10.0 - 273.15
+                    for hiF in hiCandidates(Int(c96[1]), knownOther: hiS) {
+                        let fRaw = Int(y192[1]) | (hiF << 8)
+                        let fC = 20.0 - (Double(fRaw) - 8617.0) / 37.682
+                        guard fC > -10 && fC < 75 && sC > -10 && sC < 75 else { continue }
+                        // On T2-Search KK3187, shutterC sits ~1.5°C above fpaC
+                        var err = abs((sC - fC) - 1.5)
+                        if let pf = prev420vFpaRaw {
+                            err += Double(abs(fRaw - pf)) * 0.005
+                        }
+                        if err < bestPairErr {
+                            bestPairErr = err
+                            bestShutterRaw = sRaw
+                            bestFpaRaw = fRaw
+                        }
+                    }
+                }
+                let shutterRaw = bestShutterRaw
+                let fpaRaw = bestFpaRaw
+                prev420vFpaRaw = fpaRaw
+
+                // Exact ctr_raw: use x=12 + x=13 parity cancellation ONLY when c96[13] wasn't clamped to 16;
+                // otherwise pick from hiCandidates(c96[12], 63) using x=8 (avg_raw) consistency.
+                let ctrCands12 = hiCandidates(Int(c96[12]), knownOther: prof.hi12)
+                let hCtrFromPair = Int(c96[12]) + Int(c96[13]) - (roundUp ? 32 : 31)
+                let hCtr: Int
+                if ctrCands12.contains(hCtrFromPair) && Int(c96[13]) != 16 {
+                    hCtr = hCtrFromPair
+                } else {
+                    hCtr = ctrCands12.first ?? min(max(0, 2 * Int(c96[12]) - prof.hi12), 255)
+                }
+                let ctrRaw = Int(y192[12]) | (min(max(0, hCtr), 255) << 8)
+
+                // Gather visual image luma statistics for parity disambiguation on min/max/avg
+                var yMinImg: Float = 255
+                var yMaxImg: Float = 0
+                var ySum: Double = 0
+                var yCnt = 0
+                for y in stride(from: 0, to: ih, by: 4) {
+                    let row = yBasePtr.advanced(by: y * ys)
+                    for x in stride(from: 0, to: w, by: 4) {
+                        let v = Float(row[x])
+                        if v < yMinImg { yMinImg = v }
+                        if v > yMaxImg { yMaxImg = v }
+                        ySum += Double(v)
+                        yCnt += 1
+                    }
+                }
+                let yMean = yCnt > 0 ? Float(ySum / Double(yCnt)) : 128
+                let ySpanImg = yMaxImg - yMinImg
+                let yAtMax = Float(yBasePtr[min(maxY, ih - 1) * ys + min(maxX, w - 1)])
+                let yAtMin = Float(yBasePtr[min(minY, ih - 1) * ys + min(minX, w - 1)])
+                let yAtCtr = Float(yBasePtr[(ih / 2) * ys + (w / 2)])
+
+                let rawMaxCands = hiCandidates(Int(c96[4]), knownOther: prof.hi4).map { Int(y192[4]) | ($0 << 8) }
+                let rawMinCands = hiCandidates(Int(c96[7]), knownOther: prof.hi7).map { Int(y192[7]) | ($0 << 8) }
+                let rawAvgCands = hiCandidates(Int(c96[8]), knownOther: prof.hi8).map { Int(y192[8]) | ($0 << 8) }
+
+                let maxCands = rawMaxCands.filter { $0 >= ctrRaw - 20 }
+                let minCands = rawMinCands.filter { $0 <= ctrRaw + 20 }
+                let useMaxCands = maxCands.isEmpty ? rawMaxCands : maxCands
+                let useMinCands = minCands.isEmpty ? rawMinCands : minCands
+
+                var bestMin = useMinCands.first ?? ctrRaw
+                var bestMax = useMaxCands.last ?? ctrRaw
+                var bestCost = Double.greatestFiniteMagnitude
+                let spanPenaltyWeight: Double = (ySpanImg < 200) ? 0.0030 : 0.00025
+
+                for mn in useMinCands {
+                    for mx in useMaxCands {
+                        guard mx >= mn else { continue }
+                        let span = Double(mx - mn)
+                        var cost = span * spanPenaltyWeight
+                        if let pmn = prev420vMinRaw, let pmx = prev420vMaxRaw {
+                            cost += Double(abs(mn - pmn)) * 0.0035 + Double(abs(mx - pmx)) * 0.0035
+                        }
+                        if yAtMax > yAtMin + 18 && span > 10 {
+                            let fCtrY = Double((yAtCtr - yAtMin) / (yAtMax - yAtMin))
+                            let fCtrR = Double(ctrRaw - mn) / span
+                            cost += abs(fCtrR - fCtrY) * 0.65
+                            if let bestAv = rawAvgCands.min(by: { abs($0 - ctrRaw) < abs($1 - ctrRaw) }) {
+                                let fAvgY = Double((yMean - yAtMin) / (yAtMax - yAtMin))
+                                let fAvgR = Double(bestAv - mn) / span
+                                cost += abs(fAvgR - fAvgY) * 0.45
+                            }
+                        }
+                        if cost < bestCost {
+                            bestCost = cost
+                            bestMin = mn
+                            bestMax = mx
+                        }
+                    }
+                }
+                prev420vMinRaw = bestMin
+                prev420vMaxRaw = bestMax
+
+                if let table = buildXThermTable(
+                    w: w,
+                    fpaRaw: UInt16(clamping: fpaRaw),
+                    shutterRaw: UInt16(clamping: shutterRaw),
+                    shutterFixRaw: 0,
+                    cal00: prof.cal00,
+                    cal01: prof.cal01,
+                    cal02: prof.cal02,
+                    cal03: prof.cal03,
+                    cal04: prof.cal04,
+                    cal05: prof.cal05,
+                    correction: prof.correction,
+                    reflectedTemp: prof.reflectedTemp,
+                    airTemp: prof.airTemp,
+                    humidity: prof.humidity,
+                    emissivity: prof.emissivity,
+                    distance: prof.distance,
+                    userOffsetC: alignment.tempOffsetC
+                ) {
+                    let lookup: (Int) -> Float? = { raw in
+                        let idx = raw & 0x3FFF
+                        guard idx >= 0, idx < table.count else { return nil }
+                        let val = table[idx]
+                        return (val.isFinite && val > -50 && val < 650) ? val : nil
+                    }
+                    if let minC = lookup(bestMin), let ctrC = lookup(ctrRaw), let maxC = lookup(bestMax),
+                       maxX < w, maxY < ih, minX < w, minY < ih {
+                        var spotC: Float? = nil
+                        if let tapDisplay = tapNormalized {
+                            let rawTap = displayToRaw(tapDisplay, mirror: alignment.mirrorThermal, rotationCW: alignment.thermalRotation)
+                            let tx = min(max(0, Int(rawTap.x * CGFloat(w))), w - 1)
+                            let ty = min(max(0, Int(rawTap.y * CGFloat(ih))), ih - 1)
+                            let yTap = Float(yBasePtr[ty * ys + tx])
+                            spotC = interpolateSpotTemp(yTap: yTap, yMin: yAtMin, yCtr: yAtCtr, yMax: yAtMax, minC: minC, ctrC: ctrC, maxC: maxC)
+                        }
+
+                        let shutC = Double(shutterRaw) / 10.0 - 273.15
+                        let fpaC = 20.0 - (Double(fpaRaw) - 8617.0) / 37.682
+                        let summary = String(
+                            format: "XTherm 420v 還原成功 (°C) · fpa=%.1f°C shut=%.1f°C raw[%d/%d/%d] RU=%@ · %@",
+                            fpaC, shutC, bestMin, ctrRaw, bestMax, roundUp ? "1" : "0", diag420v
+                        )
+
+                        return TemperatureStats(
+                            hasLiveTracking: true,
+                            hasRadiometricData: true,
+                            minTempC: minC,
+                            maxTempC: maxC,
+                            centerTempC: ctrC,
+                            spotTempC: spotC,
+                            minPoint: rawToDisplay(CGPoint(x: CGFloat(minX) / CGFloat(w), y: CGFloat(minY) / CGFloat(ih)), mirror: alignment.mirrorThermal, rotationCW: alignment.thermalRotation),
+                            maxPoint: rawToDisplay(CGPoint(x: CGFloat(maxX) / CGFloat(w), y: CGFloat(maxY) / CGFloat(ih)), mirror: alignment.mirrorThermal, rotationCW: alignment.thermalRotation),
+                            focusScore: fScore,
+                            focusPeak: fPeak,
+                            focusRatio: fRatio,
+                            telemetrySummary: summary
+                        )
+                    }
+                }
+            }
+        }
+
+        // 3. Try Tiny1-C double-height radiometry (256x384 — both packed and 420v biplanar!)
+        if case .tiny1c(let subH) = geom, plane0Base != nil {
+            let offsetF = Float(alignment.tempOffsetC)
+            let toC: (UInt16) -> Float = { Float($0) / 64.0 - 273.15 + offsetF }
+
             var minRaw: UInt16 = .max
             var maxRaw: UInt16 = 0
             var minX = w / 2, minY = subH / 2
             var maxX = w / 2, maxY = subH / 2
 
+            func readTiny1cU16(x: Int, y: Int) -> UInt16? {
+                if isPacked2Byte, let base = plane0Base, plane0BPR >= w * 2 {
+                    let rowBase = base.advanced(by: (subH + y) * plane0BPR)
+                    return UInt16(littleEndian: rowBase.loadUnaligned(fromByteOffset: x * 2, as: UInt16.self))
+                } else if is420v,
+                          let yBase = plane0Base?.assumingMemoryBound(to: UInt8.self),
+                          let cBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1)?.assumingMemoryBound(to: UInt8.self) {
+                    let cs = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
+                    let lo = UInt16(yBase[(subH + y) * plane0BPR + x])
+                    let hi = UInt16(cBase[(subH / 2 + y / 2) * cs + x])
+                    return lo | (hi << 8)
+                }
+                return nil
+            }
+
             for y in stride(from: 0, to: subH, by: 2) {
-                let rowBase = base.advanced(by: (startY + y) * plane0BPR)
                 for x in stride(from: 0, to: w, by: 2) {
-                    let raw = UInt16(littleEndian: rowBase.loadUnaligned(fromByteOffset: x * 2, as: UInt16.self))
-                    if raw == 0 || raw == .max { continue }
+                    guard let raw = readTiny1cU16(x: x, y: y), raw > 0, raw < .max else { continue }
                     if raw < minRaw { minRaw = raw; minX = x; minY = y }
                     if raw > maxRaw { maxRaw = raw; maxX = x; maxY = y }
                 }
             }
 
-            let offsetF = Float(alignment.tempOffsetC)
-            let toC: (UInt16) -> Float = { Float($0) / 64.0 - 273.15 + offsetF }
             let minC = toC(minRaw), maxC = toC(maxRaw)
-            if minRaw < maxRaw && minC > -60 && maxC < 700 {
-                let cx = w / 2, cy = subH / 2
-                let cRaw = UInt16(littleEndian: base.advanced(by: (startY + cy) * plane0BPR).loadUnaligned(fromByteOffset: cx * 2, as: UInt16.self))
+            if minRaw < maxRaw && minC > -60 && maxC < 700,
+               let cRaw = readTiny1cU16(x: w / 2, y: subH / 2) {
                 var spotC: Float? = nil
                 if let tapDisplay = tapNormalized {
                     let rawTap = displayToRaw(tapDisplay, mirror: alignment.mirrorThermal, rotationCW: alignment.thermalRotation)
                     let tx = min(max(0, Int(rawTap.x * CGFloat(w))), w - 1)
                     let ty = min(max(0, Int(rawTap.y * CGFloat(subH))), subH - 1)
-                    let sRaw = UInt16(littleEndian: base.advanced(by: (startY + ty) * plane0BPR).loadUnaligned(fromByteOffset: tx * 2, as: UInt16.self))
-                    spotC = toC(sRaw)
+                    if let sRaw = readTiny1cU16(x: tx, y: ty) {
+                        spotC = toC(sRaw)
+                    }
                 }
                 return TemperatureStats(
                     hasLiveTracking: true,
@@ -380,23 +803,18 @@ final class ThermalProcessor {
             }
         }
 
-        // 3. Try XTherm 4-metadata-row radiometry (e.g. InfiRay T2-Search 256x196)
-        var xthermDiagNote = ""
+        // 4. Packed 2-byte XTherm 256x196 (when native yuvs/2vuy is delivered directly)
+        var xthermDiagNote = diag420v
         if case .xtherm(let ih) = geom, isPacked2Byte, let base = plane0Base, plane0BPR >= w * 2 {
-            // Read 4 metadata rows into contiguous [UInt16]
             let metaRowCount = 4
-            let metaWordCount = w * metaRowCount
-            var metaWords = [UInt16](repeating: 0, count: metaWordCount)
+            var metaWords = [UInt16](repeating: 0, count: w * metaRowCount)
             for r in 0..<metaRowCount {
                 let rowBase = base.advanced(by: (ih + r) * plane0BPR)
                 for x in 0..<w {
                     metaWords[r * w + x] = UInt16(littleEndian: rowBase.loadUnaligned(fromByteOffset: x * 2, as: UInt16.self))
                 }
             }
-
-            func u16(_ idx: Int) -> UInt16 {
-                (idx >= 0 && idx < metaWords.count) ? metaWords[idx] : 0
-            }
+            func u16(_ idx: Int) -> UInt16 { (idx >= 0 && idx < metaWords.count) ? metaWords[idx] : 0 }
             func f32(_ idx: Int) -> Double {
                 guard idx >= 0, idx + 1 < metaWords.count else { return 0 }
                 let bits = UInt32(metaWords[idx]) | (UInt32(metaWords[idx + 1]) << 16)
@@ -408,52 +826,20 @@ final class ThermalProcessor {
             let userArea = strideWords + 127
 
             let fpaRaw = u16(1)
-            let maxXMeta = Int(u16(2))
-            let maxYMeta = Int(u16(3))
-            let maxRawMeta = u16(4)
-            let minXMeta = Int(u16(5))
-            let minYMeta = Int(u16(6))
-            let minRawMeta = u16(7)
+            let maxXMeta = Int(u16(2)), maxYMeta = Int(u16(3)), maxRawMeta = u16(4)
+            let minXMeta = Int(u16(5)), minYMeta = Int(u16(6)), minRawMeta = u16(7)
             let centerRawMeta = u16(12)
-
-            let cal00 = u16(calBlock)
-            let shutterRaw = u16(calBlock + 1)
-            let cal01 = f32(calBlock + 3)
-            let cal02 = f32(calBlock + 5)
-            let cal03 = f32(calBlock + 7)
-            let cal04 = f32(calBlock + 9)
-            let cal05 = f32(calBlock + 11)
+            let cal00 = u16(calBlock), shutterRaw = u16(calBlock + 1)
+            let cal01 = f32(calBlock + 3), cal02 = f32(calBlock + 5), cal03 = f32(calBlock + 7), cal04 = f32(calBlock + 9), cal05 = f32(calBlock + 11)
             let shutterFixRaw = u16(strideWords * 2 + 47)
 
-            let correction = f32(userArea)
-            let reflectedTemp = f32(userArea + 2)
-            let airTemp = f32(userArea + 4)
-            let humidity = f32(userArea + 6)
-            let emissivity = f32(userArea + 8)
-            let distance = Double(u16(userArea + 10))
-
-            xthermDiagNote = String(
-                format: "XTherm 256×196 meta: fpa=%u cal00=%u cal01=%.4g max=(%d,%d:%u) min=(%d,%d:%u) ctr=%u",
-                fpaRaw, cal00, cal01, maxXMeta, maxYMeta, maxRawMeta, minXMeta, minYMeta, minRawMeta, centerRawMeta
-            )
+            xthermDiagNote = String(format: "Packed XTherm fpa=%u cal00=%u cal01=%.4g", fpaRaw, cal00, cal01)
 
             if let table = buildXThermTable(
-                w: w,
-                fpaRaw: fpaRaw,
-                shutterRaw: shutterRaw,
-                shutterFixRaw: shutterFixRaw,
-                cal00: cal00,
-                cal01: cal01,
-                cal02: cal02,
-                cal03: cal03,
-                cal04: cal04,
-                cal05: cal05,
-                correction: correction,
-                reflectedTemp: reflectedTemp,
-                airTemp: airTemp,
-                humidity: humidity,
-                emissivity: emissivity,
-                distance: distance,
+                w: w, fpaRaw: fpaRaw, shutterRaw: shutterRaw, shutterFixRaw: shutterFixRaw,
+                cal00: cal00, cal01: cal01, cal02: cal02, cal03: cal03, cal04: cal04, cal05: cal05,
+                correction: f32(userArea), reflectedTemp: f32(userArea + 2), airTemp: f32(userArea + 4),
+                humidity: f32(userArea + 6), emissivity: f32(userArea + 8), distance: Double(u16(userArea + 10)),
                 userOffsetC: alignment.tempOffsetC
             ) {
                 let lookup: (UInt16) -> Float? = { raw in
@@ -462,32 +848,19 @@ final class ThermalProcessor {
                     let val = table[idx]
                     return (val.isFinite && val > -50 && val < 650) ? val : nil
                 }
-
-                // Check if metadata reports valid max/min/center temperatures
-                if let maxC = lookup(maxRawMeta),
-                   let minC = lookup(minRawMeta),
-                   let centerC = lookup(centerRawMeta),
+                if let maxC = lookup(maxRawMeta), let minC = lookup(minRawMeta), let centerC = lookup(centerRawMeta),
                    maxXMeta < w, maxYMeta < ih, minXMeta < w, minYMeta < ih {
-
-                    // Tap point: use exact 14-bit lookup if image is raw 14-bit, otherwise interpolate via visual luma between minC and maxC
                     var spotC: Float? = nil
                     if let tapDisplay = tapNormalized {
                         let rawTap = displayToRaw(tapDisplay, mirror: alignment.mirrorThermal, rotationCW: alignment.thermalRotation)
                         let tx = min(max(0, Int(rawTap.x * CGFloat(w))), w - 1)
                         let ty = min(max(0, Int(rawTap.y * CGFloat(ih))), ih - 1)
-                        let rawPix = UInt16(littleEndian: base.advanced(by: ty * plane0BPR).loadUnaligned(fromByteOffset: tx * 2, as: UInt16.self))
-                        if rawPix < 16384 && abs(Int(rawPix) - Int(centerRawMeta)) < 4000, let exact = lookup(rawPix) {
-                            spotC = exact
-                        } else {
-                            let yTap = readVisualLuma(x: tx, y: ty)
-                            let yMax = max(1, readVisualLuma(x: maxXMeta, y: maxYMeta))
-                            let yMin = readVisualLuma(x: minXMeta, y: minYMeta)
-                            let span = max(1, yMax - yMin)
-                            let frac = min(max(0, (yTap - yMin) / span), 1)
-                            spotC = minC + frac * (maxC - minC)
-                        }
+                        let yTap = readVisualLuma(x: tx, y: ty)
+                        let yMax = readVisualLuma(x: maxXMeta, y: maxYMeta)
+                        let yMin = readVisualLuma(x: minXMeta, y: minYMeta)
+                        let yCtr = readVisualLuma(x: w / 2, y: ih / 2)
+                        spotC = interpolateSpotTemp(yTap: yTap, yMin: yMin, yCtr: yCtr, yMax: yMax, minC: minC, ctrC: centerC, maxC: maxC)
                     }
-
                     return TemperatureStats(
                         hasLiveTracking: true,
                         hasRadiometricData: true,
@@ -500,23 +873,19 @@ final class ThermalProcessor {
                         focusScore: fScore,
                         focusPeak: fPeak,
                         focusRatio: fRatio,
-                        telemetrySummary: "XTherm 實時測溫 (°C) · \(xthermDiagNote)"
+                        telemetrySummary: "XTherm 原生實時測溫 (°C) · \(xthermDiagNote)"
                     )
                 }
             }
         }
 
-        // 4. Universal Real-Time Visual Hotspot Tracking Fallback (ALWAYS live on every frame!)
-        // Scans actual visual thermal luma across the image area (excluding 4 metadata rows) so
-        // Center, MAX (red), MIN (cyan), and Tap (yellow) ALWAYS track smoothly in real time.
+        // 5. Visual Fallback (when camera has no radiometric metadata)
         guard plane0Base != nil else { return TemperatureStats() }
-
         var minLum: Float = 255
         var maxLum: Float = 0
         var minX = w / 2, minY = imgH / 2
         var maxX = w / 2, maxY = imgH / 2
 
-        // Small 2px border inset avoids USB edge artifact pixels
         let margin = 4
         let yEnd = max(margin + 1, imgH - margin)
         let xEnd = max(margin + 1, w - margin)
@@ -540,8 +909,8 @@ final class ThermalProcessor {
         }
 
         let diag = xthermDiagNote.isEmpty
-            ? "視覺即時追點模式（\(w)×\(h) 未含原始測溫資料，顯示相對熱度 %）"
-            : "視覺即時追點模式（\(xthermDiagNote)）"
+            ? "視覺追點模式（\(w)×\(h) 未含原始測溫資料）"
+            : "視覺追點模式（\(xthermDiagNote)）"
 
         return TemperatureStats(
             hasLiveTracking: true,
@@ -583,12 +952,9 @@ final class ThermalProcessor {
 
             switch geom {
             case .tiny1c(let ih):
-                // Core Image origin is bottom-left: top half is y = h/2 ... h
                 ci = ci.cropped(to: CGRect(x: 0, y: CGFloat(h - ih), width: CGFloat(w), height: CGFloat(ih)))
                 ci = ci.transformed(by: CGAffineTransform(translationX: 0, y: -CGFloat(h - ih)))
             case .xtherm(let ih):
-                // Core Image origin is bottom-left: the 4 metadata rows are at the bottom (y = 0 ..< 4),
-                // so the clean visual thermal image is y = 4 ... h!
                 let metaRows = CGFloat(h - ih)
                 ci = ci.cropped(to: CGRect(x: 0, y: metaRows, width: CGFloat(w), height: CGFloat(ih)))
                 ci = ci.transformed(by: CGAffineTransform(translationX: 0, y: -metaRows))
@@ -606,10 +972,8 @@ final class ThermalProcessor {
                 ci = ci.transformed(by: CGAffineTransform(translationX: -ci.extent.origin.x, y: -ci.extent.origin.y))
             }
 
-            // High-quality Lanczos super-sampling upscale (256x192 -> 1280x960)
             var upscaled = lanczosAspectFill(ci, into: canvas)
 
-            // Real-time Digital Detail Enhancement (noise reduction + unsharp mask)
             if alignment.sharpenLevel > 0.02 {
                 upscaled = upscaled
                     .clampedToExtent()
@@ -626,7 +990,6 @@ final class ThermalProcessor {
 
             thermalGrayUpscaled = upscaled
 
-            // Apply color palette LUT
             var colored = upscaled
             if let cubeData = buildCube(for: palette),
                let filter = CIFilter(name: "CIColorCube") {
@@ -640,7 +1003,6 @@ final class ThermalProcessor {
             thermalCI = colored.cropped(to: canvas)
         }
 
-        // Prepare visible iPad camera CIImage with expanded zoom/offset calibration
         var visibleCI: CIImage?
         if let vb = visibleBuffer {
             let ci = CIImage(cvPixelBuffer: vb)
@@ -718,12 +1080,10 @@ final class ThermalProcessor {
             }
         }
 
-        // Manual Focus Peaking Overlay (neon green highlights on sharp thermal edges)
         if alignment.focusAssistEnabled, let baseImg = result, let tGray = thermalGrayUpscaled, mode != .visibleOnly {
             let peaking = tGray
                 .clampedToExtent()
                 .applyingFilter("CIEdges", parameters: [kCIInputIntensityKey: 5.5])
-                // Subtract low-level noise floor so only truly sharp in-focus edges light up green
                 .applyingFilter("CIColorMatrix", parameters: [
                     "inputRVector": CIVector(x: 0.0, y: 0.0, z: 0.0, w: 0.0),
                     "inputGVector": CIVector(x: 1.4, y: 1.4, z: 1.4, w: 0.0),
@@ -746,7 +1106,7 @@ final class ThermalProcessor {
         return UIImage(cgImage: cgImage)
     }
 
-    /// Burns crosshair, live temperature/hotspot markers, and sleek top-right horizontal color bar into snapshot.
+    /// Burns crosshair, live temperature markers, and top-right horizontal color bar into snapshot.
     static func renderSnapshotWithHUD(
         baseImage: UIImage,
         stats: TemperatureStats,
@@ -818,7 +1178,6 @@ final class ThermalProcessor {
                 }
             }
 
-            // Sleek horizontal top-right palette scale bar (does not compress main scene)
             if mode != .visibleOnly {
                 let pillRect = CGRect(x: size.width - 340, y: 20, width: 320, height: 38)
                 UIColor.black.withAlphaComponent(0.68).setFill()
