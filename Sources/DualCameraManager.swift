@@ -21,13 +21,14 @@ final class DualCameraManager: NSObject, ObservableObject {
     private let videoQueue = DispatchQueue(label: "com.custom.thermalfusion.video")
 
     private var captureSession: AVCaptureSession?
-    private let thermalOutput = AVCaptureVideoDataOutput()
-    private let visibleOutput = AVCaptureVideoDataOutput()
+    private weak var thermalOutput: AVCaptureVideoDataOutput?
+    private weak var visibleOutput: AVCaptureVideoDataOutput?
 
     private var latestThermalBuffer: CVPixelBuffer?
     private var latestVisibleBuffer: CVPixelBuffer?
     private let bufferLock = NSLock()
     private var isRendering = false
+    private var pendingReconfigure: DispatchWorkItem?
 
     init(alignment: AlignmentSettings) {
         self.alignment = alignment
@@ -70,8 +71,15 @@ final class DualCameraManager: NSObject, ObservableObject {
     }
 
     @objc private func handleDeviceChange(_ notification: Notification) {
+        // Debounce rapid USB/UVC connect/disconnect bursts during enumeration
         sessionQueue.async { [weak self] in
-            self?.configureSession()
+            guard let self else { return }
+            self.pendingReconfigure?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                self?.configureSession()
+            }
+            self.pendingReconfigure = item
+            self.sessionQueue.asyncAfter(deadline: .now() + 0.45, execute: item)
         }
     }
 
@@ -88,9 +96,47 @@ final class DualCameraManager: NSObject, ObservableObject {
         return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
     }
 
-    private func configureSession() {
-        captureSession?.stopRunning()
+    private func teardownCurrentSession() {
+        guard let old = captureSession else { return }
         captureSession = nil
+        thermalOutput = nil
+        visibleOutput = nil
+        if old.isRunning {
+            old.stopRunning()
+        }
+        old.beginConfiguration()
+        for output in old.outputs {
+            if let vOut = output as? AVCaptureVideoDataOutput {
+                vOut.setSampleBufferDelegate(nil, queue: nil)
+            }
+            old.removeOutput(output)
+        }
+        for input in old.inputs {
+            old.removeInput(input)
+        }
+        old.commitConfiguration()
+    }
+
+    private func makeVideoOutput(isExternal: Bool) -> AVCaptureVideoDataOutput {
+        let out = AVCaptureVideoDataOutput()
+        out.alwaysDiscardsLateVideoFrames = true
+        // For external UVC cameras, leave videoSettings nil so AVFoundation picks the native format safely.
+        // For built-in rear camera, prefer 32BGRA for fast Core Image processing.
+        if !isExternal {
+            out.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        }
+        out.setSampleBufferDelegate(self, queue: videoQueue)
+        return out
+    }
+
+    private func configureSession() {
+        teardownCurrentSession()
+
+        bufferLock.lock()
+        latestThermalBuffer = nil
+        latestVisibleBuffer = nil
+        isRendering = false
+        bufferLock.unlock()
 
         let external = discoverExternalCamera()
         let rear = discoverRearCamera()
@@ -104,42 +150,52 @@ final class DualCameraManager: NSObject, ObservableObject {
             let multi = AVCaptureMultiCamSession()
             multi.beginConfiguration()
 
-            var ok = true
+            var extAdded = false
+            var backAdded = false
+
+            // Fresh output instances per session to avoid "cannot be added to more than one session" crash
+            let tOut = makeVideoOutput(isExternal: true)
+            let vOut = makeVideoOutput(isExternal: false)
+
             if let extInput = try? AVCaptureDeviceInput(device: ext), multi.canAddInput(extInput) {
                 multi.addInputWithNoConnections(extInput)
-                if let port = extInput.ports(for: .video, sourceDeviceType: ext.deviceType, sourceDevicePosition: ext.position).first {
-                    thermalOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_422YpCbCr8]
-                    thermalOutput.alwaysDiscardsLateVideoFrames = true
-                    thermalOutput.setSampleBufferDelegate(self, queue: videoQueue)
-                    if multi.canAddOutput(thermalOutput) {
-                        multi.addOutputWithNoConnections(thermalOutput)
-                        let conn = AVCaptureConnection(inputPorts: [port], output: thermalOutput)
-                        if multi.canAddConnection(conn) { multi.addConnection(conn) }
+                if let port = extInput.ports(for: .video, sourceDeviceType: ext.deviceType, sourceDevicePosition: ext.position).first,
+                   multi.canAddOutput(tOut) {
+                    multi.addOutputWithNoConnections(tOut)
+                    let conn = AVCaptureConnection(inputPorts: [port], output: tOut)
+                    if multi.canAddConnection(conn) {
+                        multi.addConnection(conn)
+                        extAdded = true
                     }
                 }
-            } else { ok = false }
+            }
 
             if let backInput = try? AVCaptureDeviceInput(device: back), multi.canAddInput(backInput) {
                 multi.addInputWithNoConnections(backInput)
-                if let port = backInput.ports(for: .video, sourceDeviceType: back.deviceType, sourceDevicePosition: back.position).first {
-                    visibleOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
-                    visibleOutput.alwaysDiscardsLateVideoFrames = true
-                    visibleOutput.setSampleBufferDelegate(self, queue: videoQueue)
-                    if multi.canAddOutput(visibleOutput) {
-                        multi.addOutputWithNoConnections(visibleOutput)
-                        let conn = AVCaptureConnection(inputPorts: [port], output: visibleOutput)
-                        if multi.canAddConnection(conn) { multi.addConnection(conn) }
+                if let port = backInput.ports(for: .video, sourceDeviceType: back.deviceType, sourceDevicePosition: back.position).first,
+                   multi.canAddOutput(vOut) {
+                    multi.addOutputWithNoConnections(vOut)
+                    let conn = AVCaptureConnection(inputPorts: [port], output: vOut)
+                    if multi.canAddConnection(conn) {
+                        multi.addConnection(conn)
+                        backAdded = true
                     }
                 }
             }
 
             multi.commitConfiguration()
-            if ok {
+            if extAdded {
+                thermalOutput = tOut
+                visibleOutput = backAdded ? vOut : nil
                 captureSession = multi
                 multi.startRunning()
                 DispatchQueue.main.async {
-                    self.isMultiCamActive = true
-                    self.statusText = "雙鏡頭融合中：\(ext.localizedName)"
+                    self.isMultiCamActive = backAdded
+                    if backAdded {
+                        self.statusText = "雙鏡頭融合中：\(ext.localizedName)"
+                    } else {
+                        self.statusText = "單鏡頭模式（外接）：\(ext.localizedName)"
+                    }
                 }
                 return
             }
@@ -156,26 +212,36 @@ final class DualCameraManager: NSObject, ObservableObject {
 
         let single = AVCaptureSession()
         single.beginConfiguration()
+        var inputAdded = false
+        var outputAdded = false
+
         if let input = try? AVCaptureDeviceInput(device: device), single.canAddInput(input) {
             single.addInput(input)
+            inputAdded = true
         }
-        let targetOutput = (external != nil) ? thermalOutput : visibleOutput
-        targetOutput.videoSettings = [
-            kCVPixelBufferPixelFormatTypeKey as String: (external != nil) ? kCVPixelFormatType_422YpCbCr8 : kCVPixelFormatType_32BGRA
-        ]
-        targetOutput.alwaysDiscardsLateVideoFrames = true
-        targetOutput.setSampleBufferDelegate(self, queue: videoQueue)
+
+        let isExternal = (external != nil)
+        let targetOutput = makeVideoOutput(isExternal: isExternal)
+
         if single.canAddOutput(targetOutput) {
             single.addOutput(targetOutput)
+            outputAdded = true
         }
         single.commitConfiguration()
-        captureSession = single
-        single.startRunning()
+
+        if inputAdded && outputAdded {
+            thermalOutput = isExternal ? targetOutput : nil
+            visibleOutput = isExternal ? nil : targetOutput
+            captureSession = single
+            single.startRunning()
+        }
 
         DispatchQueue.main.async {
             self.isMultiCamActive = false
             if let ext = external {
-                self.statusText = "單鏡頭模式（外接）：\(ext.localizedName)"
+                self.statusText = inputAdded && outputAdded
+                    ? "單鏡頭模式（外接）：\(ext.localizedName)"
+                    : "外接鏡頭啟動失敗：\(ext.localizedName)"
             } else {
                 self.statusText = "未偵測到外接 InfiRay，目前顯示 iPad 實景"
             }
@@ -188,6 +254,10 @@ extension DualCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
         bufferLock.lock()
+        guard output === thermalOutput || output === visibleOutput else {
+            bufferLock.unlock()
+            return
+        }
         if output === thermalOutput {
             latestThermalBuffer = pb
             let w = CVPixelBufferGetWidth(pb)
