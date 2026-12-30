@@ -1,0 +1,48 @@
+name: Build iPadOS IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned iOS/iPadOS app
+        run: |
+          xcodebuild \
+            -project ThermalFusion.xcodeproj \
+            -scheme ThermalFusion \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ONLY_ACTIVE_ARCH=NO \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/ThermalFusion.app Payload/
+          zip -r ThermalFusion.ipa Payload
+          ls -lh ThermalFusion.ipa
+
+      - name: Upload ThermalFusion.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ThermalFusion-ipa
+          path: ThermalFusion.ipa
+          retention-days: 30
