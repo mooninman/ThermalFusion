@@ -68,12 +68,12 @@ enum ThermalPalette: String, CaseIterable, Identifiable {
         }
     }
 
-    /// SwiftUI gradient stops from HOT (top) to COLD (bottom) for vertical color scale bar
-    var verticalGradientStops: [Gradient.Stop] {
-        colorStops.reversed().map { stop in
+    /// SwiftUI gradient stops from COLD (leading) to HOT (trailing) for top horizontal scale bar
+    var horizontalGradientStops: [Gradient.Stop] {
+        colorStops.map { stop in
             Gradient.Stop(
                 color: Color(red: Double(stop.1), green: Double(stop.2), blue: Double(stop.3)),
-                location: CGFloat(1.0 - stop.0)
+                location: CGFloat(stop.0)
             )
         }
     }
@@ -100,6 +100,7 @@ enum FusionMode: String, CaseIterable, Identifiable {
 }
 
 struct TemperatureStats {
+    var hasLiveTracking: Bool = false
     var hasRadiometricData: Bool = false
     var minTempC: Float = 0
     var maxTempC: Float = 0
@@ -108,6 +109,28 @@ struct TemperatureStats {
     /// Normalized display coordinates (0...1, top-left origin, matching rotated/mirrored image)
     var minPoint: CGPoint = CGPoint(x: 0.5, y: 0.5)
     var maxPoint: CGPoint = CGPoint(x: 0.5, y: 0.5)
+    /// Real-time manual focus assist metrics
+    var focusScore: Double = 0
+    var focusPeak: Double = 0
+    var focusRatio: Double = 0
+    /// Telemetry / radiometry diagnostic summary
+    var telemetrySummary: String = "等待熱像串流..."
+
+    func formatValue(_ value: Float) -> String {
+        if hasRadiometricData {
+            return String(format: "%.1f°C", value)
+        } else {
+            return String(format: "%.0f%%", min(max(0, value), 100))
+        }
+    }
+
+    func formatCompact(_ value: Float) -> String {
+        if hasRadiometricData {
+            return String(format: "%.1f°", value)
+        } else {
+            return String(format: "%.0f%%", min(max(0, value), 100))
+        }
+    }
 }
 
 struct AlignmentSnapshot {
@@ -119,6 +142,9 @@ struct AlignmentSnapshot {
     let blendOpacity: Double
     let edgeIntensity: Double
     let edgeOpacity: Double
+    let sharpenLevel: Double
+    let focusAssistEnabled: Bool
+    let tempOffsetC: Double
     let preferMultiCam: Bool
 }
 
@@ -134,6 +160,7 @@ struct DiagnosticInfo {
     var hardwareCost: Float = 0
     var systemPressureCost: Float = 0
     var externalFormats: [String] = []
+    var telemetryDetail: String = "-"
     var lastError: String? = nil
 }
 
@@ -146,6 +173,9 @@ final class AlignmentSettings: ObservableObject {
     @Published var blendOpacity: Double { didSet { save() } }
     @Published var edgeIntensity: Double { didSet { save() } }
     @Published var edgeOpacity: Double { didSet { save() } }
+    @Published var sharpenLevel: Double { didSet { save() } }
+    @Published var focusAssistEnabled: Bool { didSet { save() } }
+    @Published var tempOffsetC: Double { didSet { save() } }
     @Published var preferMultiCam: Bool { didSet { save() } }
     @Published var burnInHUD: Bool { didSet { save() } }
 
@@ -154,13 +184,15 @@ final class AlignmentSettings: ObservableObject {
     init() {
         self.offsetX = defaults.object(forKey: "tf_offsetX") as? Double ?? 0.0
         self.offsetY = defaults.object(forKey: "tf_offsetY") as? Double ?? 0.0
-        // Default scale zoomed in because T2-Search is a telephoto lens vs iPad wide camera
         self.visibleScale = defaults.object(forKey: "tf_visibleScale") as? Double ?? 2.0
         self.thermalRotation = defaults.object(forKey: "tf_thermalRotation") as? Int ?? 0
         self.mirrorThermal = defaults.object(forKey: "tf_mirrorThermal") as? Bool ?? false
         self.blendOpacity = defaults.object(forKey: "tf_blendOpacity") as? Double ?? 0.55
         self.edgeIntensity = defaults.object(forKey: "tf_edgeIntensity") as? Double ?? 6.0
         self.edgeOpacity = defaults.object(forKey: "tf_edgeOpacity") as? Double ?? 0.75
+        self.sharpenLevel = defaults.object(forKey: "tf_sharpenLevel") as? Double ?? 0.85
+        self.focusAssistEnabled = defaults.object(forKey: "tf_focusAssistEnabled") as? Bool ?? false
+        self.tempOffsetC = defaults.object(forKey: "tf_tempOffsetC") as? Double ?? 0.0
         self.preferMultiCam = defaults.object(forKey: "tf_preferMultiCam") as? Bool ?? true
         self.burnInHUD = defaults.object(forKey: "tf_burnInHUD") as? Bool ?? true
     }
@@ -175,6 +207,9 @@ final class AlignmentSettings: ObservableObject {
             blendOpacity: blendOpacity,
             edgeIntensity: edgeIntensity,
             edgeOpacity: edgeOpacity,
+            sharpenLevel: sharpenLevel,
+            focusAssistEnabled: focusAssistEnabled,
+            tempOffsetC: tempOffsetC,
             preferMultiCam: preferMultiCam
         )
     }
@@ -188,6 +223,7 @@ final class AlignmentSettings: ObservableObject {
         blendOpacity = 0.55
         edgeIntensity = 6.0
         edgeOpacity = 0.75
+        sharpenLevel = 0.85
     }
 
     private func save() {
@@ -199,6 +235,9 @@ final class AlignmentSettings: ObservableObject {
         defaults.set(blendOpacity, forKey: "tf_blendOpacity")
         defaults.set(edgeIntensity, forKey: "tf_edgeIntensity")
         defaults.set(edgeOpacity, forKey: "tf_edgeOpacity")
+        defaults.set(sharpenLevel, forKey: "tf_sharpenLevel")
+        defaults.set(focusAssistEnabled, forKey: "tf_focusAssistEnabled")
+        defaults.set(tempOffsetC, forKey: "tf_tempOffsetC")
         defaults.set(preferMultiCam, forKey: "tf_preferMultiCam")
         defaults.set(burnInHUD, forKey: "tf_burnInHUD")
     }

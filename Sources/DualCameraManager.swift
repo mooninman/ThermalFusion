@@ -56,9 +56,9 @@ final class DualCameraManager: NSObject, ObservableObject {
     private var multiCamFailedOnceForCurrentDevice = false
     private var lastThermalInfo: String = ""
     private var lastVisibleRes: String = ""
+    private var lastTelemetryDetail: String = ""
     private var cancellables = Set<AnyCancellable>()
 
-    // FPS tracking
     private var fpsFrameCount: Int = 0
     private var fpsLastTimestamp: CFTimeInterval = CACurrentMediaTime()
 
@@ -67,7 +67,6 @@ final class DualCameraManager: NSObject, ObservableObject {
         self.currentAlignSnap = alignment.snapshot()
         super.init()
 
-        // Observe alignment changes on main thread and mirror safely to background render snapshot
         alignment.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -122,6 +121,12 @@ final class DualCameraManager: NSObject, ObservableObject {
     func toggleFreeze() {
         isFrozen.toggle()
         syncRenderState()
+    }
+
+    func resetFocusPeak() {
+        renderQueue.async { [weak self] in
+            self?.processor.resetFocusPeak()
+        }
     }
 
     func toggleTorch() {
@@ -201,7 +206,6 @@ final class DualCameraManager: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 self.diagnostics.lastError = msg
             }
-            // If MultiCam threw a runtime error while an external camera is attached, fall back to single-cam
             if self.captureSession is AVCaptureMultiCamSession, self.discoverExternalCamera() != nil {
                 self.multiCamFailedOnceForCurrentDevice = true
                 self.configureSession()
@@ -263,15 +267,29 @@ final class DualCameraManager: NSObject, ObservableObject {
     private func makeVideoOutput(isExternal: Bool) -> AVCaptureVideoDataOutput {
         let out = AVCaptureVideoDataOutput()
         out.alwaysDiscardsLateVideoFrames = true
-        // External UVC cameras: keep videoSettings empty so iPadOS delivers the native format
-        // without throwing NSInvalidArgumentException for unsupported pixel formats.
         if !isExternal {
             out.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         } else {
+            // Keep empty initially so adding to session never throws; native yuvs/2vuy is negotiated safely after attach.
             out.videoSettings = [:]
         }
         out.setSampleBufferDelegate(self, queue: videoQueue)
         return out
+    }
+
+    /// After an external UVC output is attached, request native YUY2 ('yuvs' or '2vuy') ONLY if
+    /// iPadOS explicitly lists it in availableVideoPixelFormatTypes, preserving raw 16-bit metadata rows.
+    private func preferNativeYUV422IfAvailable(on output: AVCaptureVideoDataOutput) {
+        let avail = output.availableVideoPixelFormatTypes
+        let preferred: [OSType] = [
+            kCVPixelFormatType_422YpCbCr8_yuvs,
+            kCVPixelFormatType_422YpCbCr8
+        ]
+        if let chosen = preferred.first(where: { avail.contains($0) }) {
+            _ = TFCatchObjCException {
+                output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: chosen]
+            }
+        }
     }
 
     private func formatFourCC(_ code: OSType) -> String {
@@ -303,27 +321,38 @@ final class DualCameraManager: NSObject, ObservableObject {
         return list
     }
 
-    /// Gently selects a 1.5x double-height radiometric format (e.g. 256x384) on InfiRay if available.
+    /// Prefers InfiRay radiometric formats: XTherm 256x196 (192 + 4 metadata rows) or Tiny1-C 256x384,
+    /// favoring native 'yuvs' (YUY2) so metadata bytes stay intact.
     private func configurePreferredExternalFormat(_ device: AVCaptureDevice, forMultiCam: Bool) {
-        let candidates = device.formats.filter { fmt in
-            let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
-            guard dims.width > 0, dims.height > 0 else { return false }
-            let ratio = Double(dims.height) / Double(dims.width)
-            let isRadiometricShape = abs(ratio - 1.5) < 0.05
-            return isRadiometricShape && (!forMultiCam || fmt.isMultiCamSupported)
+        let pool = forMultiCam ? device.formats.filter { $0.isMultiCamSupported } : device.formats
+        let usable = pool.isEmpty ? device.formats : pool
+
+        func score(_ fmt: AVCaptureDevice.Format) -> Int {
+            let desc = fmt.formatDescription
+            let d = CMVideoFormatDescriptionGetDimensions(desc)
+            let sub = CMFormatDescriptionGetMediaSubType(desc)
+            var s = 0
+            if (d.width == 256 && d.height == 196) || (d.width == 384 && d.height == 292) || (d.width == 640 && d.height == 516) {
+                s += 100 // XTherm 4-row metadata
+            } else if d.width > 0 && abs(Double(d.height) / Double(d.width) - 1.5) < 0.05 {
+                s += 90 // Tiny1-C double-height
+            }
+            if sub == kCVPixelFormatType_422YpCbCr8_yuvs || sub == kCVPixelFormatType_422YpCbCr8 {
+                s += 20
+            }
+            return s
         }
-        guard let preferred = candidates.first else { return }
+
+        guard let best = usable.max(by: { score($0) < score($1) }), score(best) > 0 else { return }
         _ = TFCatchObjCException {
             do {
                 try device.lockForConfiguration()
-                device.activeFormat = preferred
+                device.activeFormat = best
                 device.unlockForConfiguration()
             } catch {}
         }
     }
 
-    /// Picks a lightweight MultiCam-supported format on the iPad rear camera (e.g. 1280x720 or 1920x1080)
-    /// to keep AVCaptureMultiCamSession hardwareCost low.
     private func configureLightweightRearMultiCamFormat(_ device: AVCaptureDevice) {
         let mcFormats = device.formats.filter { $0.isMultiCamSupported }
         guard !mcFormats.isEmpty else { return }
@@ -379,6 +408,7 @@ final class DualCameraManager: NSObject, ObservableObject {
         thermalFramesReceivedInSession = 0
         lastThermalInfo = ""
         lastVisibleRes = ""
+        lastTelemetryDetail = ""
         stateLock.unlock()
 
         let external = discoverExternalCamera()
@@ -388,7 +418,6 @@ final class DualCameraManager: NSObject, ObservableObject {
         let extFormats = external.map { describeFormats(for: $0) } ?? []
         let multiCamSupported = AVCaptureMultiCamSession.isMultiCamSupported
 
-        // Inspect supportedMultiCamDeviceSets for diagnostics
         let multiDiscovery = AVCaptureDevice.DiscoverySession(
             deviceTypes: [.external, .builtInWideAngleCamera],
             mediaType: .video,
@@ -417,14 +446,12 @@ final class DualCameraManager: NSObject, ObservableObject {
         stateLock.unlock()
         let wantMultiCam = preferMC && !multiCamFailedOnceForCurrentDevice
 
-        // 1. Try AVCaptureMultiCamSession safely inside ObjC exception guard
         if let ext = external, let back = rear, multiCamSupported, wantMultiCam {
             if tryStartMultiCam(external: ext, rear: back) {
                 return
             }
         }
 
-        // 2. Fallback: Single AVCaptureSession (external UVC preferred, otherwise rear iPad camera)
         startSingleCamera(external: external, rear: rear)
     }
 
@@ -456,6 +483,7 @@ final class DualCameraManager: NSObject, ObservableObject {
                     let conn = AVCaptureConnection(inputPorts: [port], output: tOut)
                     if multi.canAddConnection(conn) {
                         multi.addConnection(conn)
+                        self.preferNativeYUV422IfAvailable(on: tOut)
                         extAdded = true
                     }
                 }
@@ -481,7 +509,6 @@ final class DualCameraManager: NSObject, ObservableObject {
             hwCost = multi.hardwareCost
             pressureCost = multi.systemPressureCost
 
-            // If hardwareCost exceeds iPad budget (> 1.0), reject cleanly and fall back to single cam
             if extAdded && backAdded && hwCost <= 1.0 {
                 multi.startRunning()
                 createdSession = multi
@@ -517,14 +544,13 @@ final class DualCameraManager: NSObject, ObservableObject {
 
         DispatchQueue.main.async {
             self.isMultiCamActive = true
-            self.statusText = "雙鏡頭融合中：\(ext.localizedName)"
+            self.statusText = "雙鏡頭融合：\(ext.localizedName)"
             self.diagnostics.sessionMode = "AVCaptureMultiCamSession（雙鏡頭融合）"
             self.diagnostics.hardwareCost = hwCost
             self.diagnostics.systemPressureCost = pressureCost
             self.diagnostics.lastError = nil
         }
 
-        // Watchdog: if external UVC delivers 0 frames within 2.5s in MultiCam, auto-fallback to SingleCam
         let wd = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.stateLock.lock()
@@ -575,6 +601,9 @@ final class DualCameraManager: NSObject, ObservableObject {
             let targetOutput = self.makeVideoOutput(isExternal: isExternal)
             if single.canAddOutput(targetOutput) {
                 single.addOutput(targetOutput)
+                if isExternal {
+                    self.preferNativeYUV422IfAvailable(on: targetOutput)
+                }
                 outputAdded = true
             }
 
@@ -607,11 +636,11 @@ final class DualCameraManager: NSObject, ObservableObject {
             }
             if let ext = external {
                 self.statusText = (ok && inputAdded && outputAdded)
-                    ? "單鏡頭模式（外接）：\(ext.localizedName)"
+                    ? "單鏡頭模式：\(ext.localizedName)"
                     : "外接鏡頭啟動失敗：\(ext.localizedName)"
                 self.diagnostics.sessionMode = "AVCaptureSession（僅外接熱像儀）"
             } else {
-                self.statusText = "未偵測到外接 InfiRay，目前顯示 iPad 實景"
+                self.statusText = "未偵測到 InfiRay（顯示 iPad 實景）"
                 self.diagnostics.sessionMode = "AVCaptureSession（僅 iPad 後鏡頭）"
             }
         }
@@ -722,7 +751,6 @@ extension DualCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
                 alignment: align
             )
 
-            // FPS calculation
             self.fpsFrameCount += 1
             let now = CACurrentMediaTime()
             var reportedFPS: Double? = nil
@@ -733,6 +761,8 @@ extension DualCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             }
 
             self.stateLock.lock()
+            let telemetryChanged = (self.lastTelemetryDetail != tempStats.telemetrySummary)
+            if telemetryChanged { self.lastTelemetryDetail = tempStats.telemetrySummary }
             self.isRendering = false
             self.stateLock.unlock()
 
@@ -743,6 +773,9 @@ extension DualCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
                 }
                 if let fps = reportedFPS {
                     self.diagnostics.fps = fps
+                }
+                if telemetryChanged {
+                    self.diagnostics.telemetryDetail = tempStats.telemetrySummary
                 }
             }
         }

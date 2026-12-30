@@ -1,12 +1,33 @@
 import CoreImage
 import CoreVideo
+import Foundation
 import UIKit
 
 final class ThermalProcessor {
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private var cubeCache: [ThermalPalette: Data] = [:]
 
-    /// Converts palette color stops into a 3D CIColorCube (dim=16) mapping luminance -> palette color.
+    // Cached XTherm 14-bit lookup table
+    private struct XThermCacheKey: Equatable {
+        let fpaRaw: UInt16
+        let shutterRaw: UInt16
+        let cal00: UInt16
+        let offsetTenths: Int
+    }
+    private var xthermCacheKey: XThermCacheKey?
+    private var xthermTable: [Float]?
+
+    // Focus sharpness peak tracker (with gentle decay so moving to a new scene re-calibrates automatically)
+    private var rollingFocusPeak: Double = 0
+    private var smoothedFocusScore: Double = 0
+
+    func resetFocusPeak() {
+        rollingFocusPeak = 0
+        smoothedFocusScore = 0
+    }
+
+    // MARK: - Palette 3D LUT
+
     private func buildCube(for palette: ThermalPalette) -> Data? {
         if palette == .original { return nil }
         if let cached = cubeCache[palette] { return cached }
@@ -88,7 +109,157 @@ final class ThermalProcessor {
         return CGPoint(x: min(max(0, u), 1), y: min(max(0, v), 1))
     }
 
-    /// Detects InfiRay double-height frame (e.g. 256x384 -> top 256x192 image, bottom 256x192 uint16 temp map).
+    // MARK: - Stream geometry classification
+
+    private enum ThermalGeometry {
+        case xtherm(imageHeight: Int) // e.g. 256x196 (192 + 4 metadata rows), 384x292, 640x516
+        case tiny1c(imageHeight: Int) // e.g. 256x384 (top 192 visual + bottom 192 uint16 Kelvin*64)
+        case standard(imageHeight: Int)
+    }
+
+    private func classifyGeometry(width w: Int, height h: Int) -> ThermalGeometry {
+        if w > 0 && h > 4 {
+            // Check Tiny1-C double height (e.g., 256x384 -> ratio 1.5)
+            if abs(Double(h) / Double(w) - 1.5) < 0.05 {
+                return .tiny1c(imageHeight: h / 2)
+            }
+            // Check XTherm 4-row metadata layout (256x196, 384x292, 640x516, 240x184)
+            if (w == 256 && h == 196) ||
+               (w == 384 && h == 292) ||
+               (w == 640 && h == 516) ||
+               (w == 240 && h == 184) {
+                return .xtherm(imageHeight: h - 4)
+            }
+        }
+        return .standard(imageHeight: h)
+    }
+
+    // MARK: - XTherm 4-row metadata radiometry (InfiRay T2-Search / T2S+ / 1514:0001)
+
+    private func buildXThermTable(
+        w: Int,
+        fpaRaw: UInt16,
+        shutterRaw: UInt16,
+        shutterFixRaw: UInt16,
+        cal00: UInt16,
+        cal01: Double,
+        cal02: Double,
+        cal03: Double,
+        cal04: Double,
+        cal05: Double,
+        correction: Double,
+        reflectedTemp: Double,
+        airTemp: Double,
+        humidity: Double,
+        emissivity: Double,
+        distance: Double,
+        userOffsetC: Double
+    ) -> [Float]? {
+        guard cal01.isFinite, abs(cal01) > 1e-12,
+              cal02.isFinite, cal03.isFinite, cal04.isFinite, cal05.isFinite,
+              cal00 > 0 else {
+            return nil
+        }
+
+        let key = XThermCacheKey(
+            fpaRaw: fpaRaw,
+            shutterRaw: shutterRaw,
+            cal00: cal00,
+            offsetTenths: Int((userOffsetC * 10.0).rounded())
+        )
+        if let cached = xthermTable, xthermCacheKey == key {
+            return cached
+        }
+
+        // Sensor constants for 256-wide InfiRay XTherm (default) vs 384/640
+        let fpaOffset: Double = (w == 256) ? 8617.0 : (w == 640 ? 6867.0 : 7800.0)
+        let fpaDivisor: Double = (w == 256) ? 37.682 : (w == 640 ? 33.8 : 36.0)
+        let cal00OffsetBase: Double = (w == 256) ? 170.0 : 390.0
+        let cal00FpaMult: Double = (w == 256) ? 0.0 : 7.05
+
+        let fpaC = 20.0 - (Double(fpaRaw) - fpaOffset) / fpaDivisor
+        guard fpaC.isFinite, fpaC > -40, fpaC < 95 else { return nil }
+
+        // Decode V2 & V1 shutter temperature candidates, fall back to FPA if out of plausible range
+        let hiByte = Int((shutterFixRaw >> 8) & 0xFF)
+        let shutterFixV2 = Double(hiByte >= 128 ? hiByte - 256 : hiByte) / 10.0
+        let shutterValV2: Double = (shutterRaw < 2049)
+            ? Double(shutterRaw) * 0.625
+            : Double(0xFFF - Int(shutterRaw)) * -0.625
+        let shutterTempV2 = (shutterValV2 + 2731.5) / 10.0 - 273.15 + shutterFixV2
+        let shutterTempV1 = Double(shutterRaw) / 10.0 - 273.15
+
+        let shutterC: Double
+        if shutterTempV2 > -10 && shutterTempV2 < 75 {
+            shutterC = shutterTempV2
+        } else if shutterTempV1 > -10 && shutterTempV1 < 75 {
+            shutterC = shutterTempV1
+        } else {
+            shutterC = fpaC
+        }
+
+        // Sanitize uncommitted user-area parameters (uninitialized firmware defaults can be 0 or 0.02)
+        let emis = (emissivity.isFinite && emissivity > 0.1 && emissivity <= 1.0) ? emissivity : 0.95
+        let air = (airTemp.isFinite && airTemp > -40 && airTemp < 80 && abs(airTemp) > 0.001) ? airTemp : 20.0
+        let refl = (reflectedTemp.isFinite && reflectedTemp > -40 && reflectedTemp < 80 && abs(reflectedTemp) > 0.001) ? reflectedTemp : 20.0
+        let hum = (humidity.isFinite && humidity > 0.01 && humidity <= 1.0) ? humidity : 0.5
+        let dist = (distance.isFinite && distance >= 1.0 && distance <= 50.0) ? min(distance, 20.0) : 1.0
+        let corr = (correction.isFinite && abs(correction) < 30.0) ? correction : 0.0
+
+        let zeroC = 273.15
+        let calA = cal02 / (2.0 * cal01)
+        let calB = (cal02 * cal02) / (4.0 * cal01 * cal01)
+        let calC = cal01 * shutterC * shutterC + shutterC * cal02
+        let calD = (cal03 * fpaC + cal04) * fpaC + cal05
+        let cal00Corr = max(0.0, (cal00OffsetBase - fpaC * cal00FpaMult).rounded(.towardZero))
+        let tableOffset = Double(cal00) - cal00Corr
+
+        let waterVapour = hum * exp(1.5587 + air * (0.06939 + air * (-2.7816e-4 + air * 6.8455e-7)))
+        let sqw = sqrt(max(0, waterVapour))
+        let nsqd = -sqrt(dist)
+        let atm = 1.9 * exp(nsqd * (0.006569 - 0.002276 * sqw)) - 0.9 * exp(nsqd * (0.01262 - 0.00667 * sqw))
+        let denom = emis * atm
+        guard denom.isFinite, denom > 1e-6 else { return nil }
+
+        let reflK4 = pow(refl + zeroC, 4.0)
+        let airK4 = pow(air + zeroC, 4.0)
+        let numSub = (1.0 - emis) * atm * reflK4 + (1.0 - atm) * airK4
+        let distFactor = (dist * 0.85 - 1.125) / 100.0
+
+        let tableSize = 16384
+        var table = [Float](repeating: .nan, count: tableSize)
+        for i in 0..<tableSize {
+            let inner = abs(((Double(i) - tableOffset) * calD + calC) / cal01 + calB)
+            let n = sqrt(inner)
+            let apparentK = n - calA + zeroC
+            let wtot = apparentK * apparentK * apparentK * apparentK
+            let baseVal = (wtot - numSub) / denom
+            if baseVal > 0 && baseVal.isFinite {
+                let ttot = sqrt(sqrt(baseVal)) - zeroC
+                let t = ttot + distFactor * (ttot - air) + corr + userOffsetC
+                table[i] = Float(t)
+            }
+        }
+
+        xthermCacheKey = key
+        xthermTable = table
+        return table
+    }
+
+    // MARK: - Real-time Temperature, Hotspot Tracking & Manual Focus Sharpness
+
+    private func updateFocusMetrics(rawScore: Double) -> (Double, Double, Double) {
+        if smoothedFocusScore == 0 {
+            smoothedFocusScore = rawScore
+        } else {
+            smoothedFocusScore = smoothedFocusScore * 0.65 + rawScore * 0.35
+        }
+        // Slowly decay peak (0.3% per frame) so pointing at a new scene re-adapts naturally
+        rollingFocusPeak = max(rollingFocusPeak * 0.997, smoothedFocusScore)
+        let ratio = (rollingFocusPeak > 1e-5) ? min(1.0, smoothedFocusScore / rollingFocusPeak) : 0
+        return (smoothedFocusScore, rollingFocusPeak, ratio)
+    }
+
     func extractTemperatureStats(
         from pixelBuffer: CVPixelBuffer,
         tapNormalized: CGPoint?,
@@ -96,88 +267,299 @@ final class ThermalProcessor {
     ) -> TemperatureStats {
         let w = CVPixelBufferGetWidth(pixelBuffer)
         let h = CVPixelBufferGetHeight(pixelBuffer)
-        guard w > 0, h > 0, abs(Double(h) / Double(w) - 1.5) < 0.05 else {
-            return TemperatureStats(hasRadiometricData: false)
-        }
+        guard w > 4, h > 4 else { return TemperatureStats() }
+
+        let geom = classifyGeometry(width: w, height: h)
+        let pixelFmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
 
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
-        guard !CVPixelBufferIsPlanar(pixelBuffer),
-              let base = CVPixelBufferGetBaseAddress(pixelBuffer) else {
-            return TemperatureStats(hasRadiometricData: false)
-        }
-        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-        let pixelFmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
-        let isTwoBytesPerPixel = (pixelFmt == kCVPixelFormatType_422YpCbCr8 ||
-                                  pixelFmt == kCVPixelFormatType_422YpCbCr8_yuvs ||
-                                  pixelFmt == kCVPixelFormatType_16Gray)
-        guard isTwoBytesPerPixel, bytesPerRow >= w * 2 else {
-            return TemperatureStats(hasRadiometricData: false)
+        let isPacked2Byte = !CVPixelBufferIsPlanar(pixelBuffer) &&
+            (pixelFmt == kCVPixelFormatType_422YpCbCr8 ||
+             pixelFmt == kCVPixelFormatType_422YpCbCr8_yuvs ||
+             pixelFmt == kCVPixelFormatType_16Gray)
+
+        // Helper: read luma 0..255 at (x, y) from ANY pixel format (yuvs, 2vuy, 420v, 420f, BGRA)
+        let isPlanar = CVPixelBufferIsPlanar(pixelBuffer)
+        let plane0Base = isPlanar ? CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) : CVPixelBufferGetBaseAddress(pixelBuffer)
+        let plane0BPR = isPlanar ? CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0) : CVPixelBufferGetBytesPerRow(pixelBuffer)
+
+        func readVisualLuma(x: Int, y: Int) -> Float {
+            guard let base = plane0Base else { return 0 }
+            let row = base.advanced(by: y * plane0BPR)
+            if isPlanar {
+                // 420v / 420f: Plane 0 is 1-byte Y luma
+                return Float(row.load(fromByteOffset: x, as: UInt8.self))
+            } else if pixelFmt == kCVPixelFormatType_422YpCbCr8_yuvs {
+                // YUY2 (Y0 U0 Y1 V0): even byte is Y
+                return Float(row.load(fromByteOffset: x * 2, as: UInt8.self))
+            } else if pixelFmt == kCVPixelFormatType_422YpCbCr8 {
+                // UYVY (U0 Y0 V0 Y1): odd byte is Y
+                return Float(row.load(fromByteOffset: x * 2 + 1, as: UInt8.self))
+            } else if pixelFmt == kCVPixelFormatType_32BGRA {
+                let b = Float(row.load(fromByteOffset: x * 4, as: UInt8.self))
+                let g = Float(row.load(fromByteOffset: x * 4 + 1, as: UInt8.self))
+                let r = Float(row.load(fromByteOffset: x * 4 + 2, as: UInt8.self))
+                return 0.2126 * r + 0.7152 * g + 0.0722 * b
+            }
+            return Float(row.load(fromByteOffset: x, as: UInt8.self))
         }
 
-        let startY = h / 2
-        let subH = h - startY
-        var minRaw: UInt16 = .max
-        var maxRaw: UInt16 = 0
-        var minX = w / 2, minY = subH / 2
-        var maxX = w / 2, maxY = subH / 2
+        // 1. Compute real-time manual focus sharpness score (gradient energy in central 60% ROI)
+        let imgH: Int
+        switch geom {
+        case .xtherm(let ih): imgH = ih
+        case .tiny1c(let ih): imgH = ih
+        case .standard(let ih): imgH = ih
+        }
 
-        let step = 2
-        for y in stride(from: 0, to: subH, by: step) {
-            let rowBase = base.advanced(by: (startY + y) * bytesPerRow)
-            for x in stride(from: 0, to: w, by: step) {
-                let raw = UInt16(littleEndian: rowBase.loadUnaligned(fromByteOffset: x * 2, as: UInt16.self))
-                if raw == 0 || raw == .max { continue }
-                if raw < minRaw { minRaw = raw; minX = x; minY = y }
-                if raw > maxRaw { maxRaw = raw; maxX = x; maxY = y }
+        let roiX0 = w / 5, roiX1 = max(roiX0 + 2, (w * 4) / 5)
+        let roiY0 = imgH / 5, roiY1 = max(roiY0 + 2, (imgH * 4) / 5)
+        var gradAccum: Double = 0
+        var gradSamples: Int = 0
+        if plane0Base != nil {
+            for y in stride(from: roiY0 + 1, to: roiY1 - 1, by: 2) {
+                for x in stride(from: roiX0 + 1, to: roiX1 - 1, by: 2) {
+                    let gx = Double(readVisualLuma(x: x + 1, y: y) - readVisualLuma(x: x - 1, y: y))
+                    let gy = Double(readVisualLuma(x: x, y: y + 1) - readVisualLuma(x: x, y: y - 1))
+                    gradAccum += (gx * gx + gy * gy)
+                    gradSamples += 1
+                }
+            }
+        }
+        let rawFocusScore = gradSamples > 0 ? sqrt(gradAccum / Double(gradSamples)) : 0
+        let (fScore, fPeak, fRatio) = updateFocusMetrics(rawScore: rawFocusScore)
+
+        // 2. Try Tiny1-C double-height radiometry (e.g. 256x384)
+        if case .tiny1c(let subH) = geom, isPacked2Byte, let base = plane0Base, plane0BPR >= w * 2 {
+            let startY = h / 2
+            var minRaw: UInt16 = .max
+            var maxRaw: UInt16 = 0
+            var minX = w / 2, minY = subH / 2
+            var maxX = w / 2, maxY = subH / 2
+
+            for y in stride(from: 0, to: subH, by: 2) {
+                let rowBase = base.advanced(by: (startY + y) * plane0BPR)
+                for x in stride(from: 0, to: w, by: 2) {
+                    let raw = UInt16(littleEndian: rowBase.loadUnaligned(fromByteOffset: x * 2, as: UInt16.self))
+                    if raw == 0 || raw == .max { continue }
+                    if raw < minRaw { minRaw = raw; minX = x; minY = y }
+                    if raw > maxRaw { maxRaw = raw; maxX = x; maxY = y }
+                }
+            }
+
+            let offsetF = Float(alignment.tempOffsetC)
+            let toC: (UInt16) -> Float = { Float($0) / 64.0 - 273.15 + offsetF }
+            let minC = toC(minRaw), maxC = toC(maxRaw)
+            if minRaw < maxRaw && minC > -60 && maxC < 700 {
+                let cx = w / 2, cy = subH / 2
+                let cRaw = UInt16(littleEndian: base.advanced(by: (startY + cy) * plane0BPR).loadUnaligned(fromByteOffset: cx * 2, as: UInt16.self))
+                var spotC: Float? = nil
+                if let tapDisplay = tapNormalized {
+                    let rawTap = displayToRaw(tapDisplay, mirror: alignment.mirrorThermal, rotationCW: alignment.thermalRotation)
+                    let tx = min(max(0, Int(rawTap.x * CGFloat(w))), w - 1)
+                    let ty = min(max(0, Int(rawTap.y * CGFloat(subH))), subH - 1)
+                    let sRaw = UInt16(littleEndian: base.advanced(by: (startY + ty) * plane0BPR).loadUnaligned(fromByteOffset: tx * 2, as: UInt16.self))
+                    spotC = toC(sRaw)
+                }
+                return TemperatureStats(
+                    hasLiveTracking: true,
+                    hasRadiometricData: true,
+                    minTempC: minC,
+                    maxTempC: maxC,
+                    centerTempC: toC(cRaw),
+                    spotTempC: spotC,
+                    minPoint: rawToDisplay(CGPoint(x: CGFloat(minX) / CGFloat(w), y: CGFloat(minY) / CGFloat(subH)), mirror: alignment.mirrorThermal, rotationCW: alignment.thermalRotation),
+                    maxPoint: rawToDisplay(CGPoint(x: CGFloat(maxX) / CGFloat(w), y: CGFloat(maxY) / CGFloat(subH)), mirror: alignment.mirrorThermal, rotationCW: alignment.thermalRotation),
+                    focusScore: fScore,
+                    focusPeak: fPeak,
+                    focusRatio: fRatio,
+                    telemetrySummary: "Tiny1-C \(w)×\(h) 實時測溫 (°C)"
+                )
             }
         }
 
-        func toCelsius(_ raw: UInt16) -> Float {
-            return Float(raw) / 64.0 - 273.15
+        // 3. Try XTherm 4-metadata-row radiometry (e.g. InfiRay T2-Search 256x196)
+        var xthermDiagNote = ""
+        if case .xtherm(let ih) = geom, isPacked2Byte, let base = plane0Base, plane0BPR >= w * 2 {
+            // Read 4 metadata rows into contiguous [UInt16]
+            let metaRowCount = 4
+            let metaWordCount = w * metaRowCount
+            var metaWords = [UInt16](repeating: 0, count: metaWordCount)
+            for r in 0..<metaRowCount {
+                let rowBase = base.advanced(by: (ih + r) * plane0BPR)
+                for x in 0..<w {
+                    metaWords[r * w + x] = UInt16(littleEndian: rowBase.loadUnaligned(fromByteOffset: x * 2, as: UInt16.self))
+                }
+            }
+
+            func u16(_ idx: Int) -> UInt16 {
+                (idx >= 0 && idx < metaWords.count) ? metaWords[idx] : 0
+            }
+            func f32(_ idx: Int) -> Double {
+                guard idx >= 0, idx + 1 < metaWords.count else { return 0 }
+                let bits = UInt32(metaWords[idx]) | (UInt32(metaWords[idx + 1]) << 16)
+                return Double(Float(bitPattern: bits))
+            }
+
+            let strideWords = (w == 256 || w == 240) ? w : (w * 3)
+            let calBlock = strideWords
+            let userArea = strideWords + 127
+
+            let fpaRaw = u16(1)
+            let maxXMeta = Int(u16(2))
+            let maxYMeta = Int(u16(3))
+            let maxRawMeta = u16(4)
+            let minXMeta = Int(u16(5))
+            let minYMeta = Int(u16(6))
+            let minRawMeta = u16(7)
+            let centerRawMeta = u16(12)
+
+            let cal00 = u16(calBlock)
+            let shutterRaw = u16(calBlock + 1)
+            let cal01 = f32(calBlock + 3)
+            let cal02 = f32(calBlock + 5)
+            let cal03 = f32(calBlock + 7)
+            let cal04 = f32(calBlock + 9)
+            let cal05 = f32(calBlock + 11)
+            let shutterFixRaw = u16(strideWords * 2 + 47)
+
+            let correction = f32(userArea)
+            let reflectedTemp = f32(userArea + 2)
+            let airTemp = f32(userArea + 4)
+            let humidity = f32(userArea + 6)
+            let emissivity = f32(userArea + 8)
+            let distance = Double(u16(userArea + 10))
+
+            xthermDiagNote = String(
+                format: "XTherm 256×196 meta: fpa=%u cal00=%u cal01=%.4g max=(%d,%d:%u) min=(%d,%d:%u) ctr=%u",
+                fpaRaw, cal00, cal01, maxXMeta, maxYMeta, maxRawMeta, minXMeta, minYMeta, minRawMeta, centerRawMeta
+            )
+
+            if let table = buildXThermTable(
+                w: w,
+                fpaRaw: fpaRaw,
+                shutterRaw: shutterRaw,
+                shutterFixRaw: shutterFixRaw,
+                cal00: cal00,
+                cal01: cal01,
+                cal02: cal02,
+                cal03: cal03,
+                cal04: cal04,
+                cal05: cal05,
+                correction: correction,
+                reflectedTemp: reflectedTemp,
+                airTemp: airTemp,
+                humidity: humidity,
+                emissivity: emissivity,
+                distance: distance,
+                userOffsetC: alignment.tempOffsetC
+            ) {
+                let lookup: (UInt16) -> Float? = { raw in
+                    let idx = Int(raw & 0x3FFF)
+                    guard idx >= 0, idx < table.count else { return nil }
+                    let val = table[idx]
+                    return (val.isFinite && val > -50 && val < 650) ? val : nil
+                }
+
+                // Check if metadata reports valid max/min/center temperatures
+                if let maxC = lookup(maxRawMeta),
+                   let minC = lookup(minRawMeta),
+                   let centerC = lookup(centerRawMeta),
+                   maxXMeta < w, maxYMeta < ih, minXMeta < w, minYMeta < ih {
+
+                    // Tap point: use exact 14-bit lookup if image is raw 14-bit, otherwise interpolate via visual luma between minC and maxC
+                    var spotC: Float? = nil
+                    if let tapDisplay = tapNormalized {
+                        let rawTap = displayToRaw(tapDisplay, mirror: alignment.mirrorThermal, rotationCW: alignment.thermalRotation)
+                        let tx = min(max(0, Int(rawTap.x * CGFloat(w))), w - 1)
+                        let ty = min(max(0, Int(rawTap.y * CGFloat(ih))), ih - 1)
+                        let rawPix = UInt16(littleEndian: base.advanced(by: ty * plane0BPR).loadUnaligned(fromByteOffset: tx * 2, as: UInt16.self))
+                        if rawPix < 16384 && abs(Int(rawPix) - Int(centerRawMeta)) < 4000, let exact = lookup(rawPix) {
+                            spotC = exact
+                        } else {
+                            let yTap = readVisualLuma(x: tx, y: ty)
+                            let yMax = max(1, readVisualLuma(x: maxXMeta, y: maxYMeta))
+                            let yMin = readVisualLuma(x: minXMeta, y: minYMeta)
+                            let span = max(1, yMax - yMin)
+                            let frac = min(max(0, (yTap - yMin) / span), 1)
+                            spotC = minC + frac * (maxC - minC)
+                        }
+                    }
+
+                    return TemperatureStats(
+                        hasLiveTracking: true,
+                        hasRadiometricData: true,
+                        minTempC: minC,
+                        maxTempC: maxC,
+                        centerTempC: centerC,
+                        spotTempC: spotC,
+                        minPoint: rawToDisplay(CGPoint(x: CGFloat(minXMeta) / CGFloat(w), y: CGFloat(minYMeta) / CGFloat(ih)), mirror: alignment.mirrorThermal, rotationCW: alignment.thermalRotation),
+                        maxPoint: rawToDisplay(CGPoint(x: CGFloat(maxXMeta) / CGFloat(w), y: CGFloat(maxYMeta) / CGFloat(ih)), mirror: alignment.mirrorThermal, rotationCW: alignment.thermalRotation),
+                        focusScore: fScore,
+                        focusPeak: fPeak,
+                        focusRatio: fRatio,
+                        telemetrySummary: "XTherm 實時測溫 (°C) · \(xthermDiagNote)"
+                    )
+                }
+            }
         }
 
-        let minC = toCelsius(minRaw)
-        let maxC = toCelsius(maxRaw)
-        guard minRaw < maxRaw, minC > -60, maxC < 700 else {
-            return TemperatureStats(hasRadiometricData: false)
+        // 4. Universal Real-Time Visual Hotspot Tracking Fallback (ALWAYS live on every frame!)
+        // Scans actual visual thermal luma across the image area (excluding 4 metadata rows) so
+        // Center, MAX (red), MIN (cyan), and Tap (yellow) ALWAYS track smoothly in real time.
+        guard plane0Base != nil else { return TemperatureStats() }
+
+        var minLum: Float = 255
+        var maxLum: Float = 0
+        var minX = w / 2, minY = imgH / 2
+        var maxX = w / 2, maxY = imgH / 2
+
+        // Small 2px border inset avoids USB edge artifact pixels
+        let margin = 4
+        let yEnd = max(margin + 1, imgH - margin)
+        let xEnd = max(margin + 1, w - margin)
+        for y in stride(from: margin, to: yEnd, by: 2) {
+            for x in stride(from: margin, to: xEnd, by: 2) {
+                let lum = readVisualLuma(x: x, y: y)
+                if lum < minLum { minLum = lum; minX = x; minY = y }
+                if lum > maxLum { maxLum = lum; maxX = x; maxY = y }
+            }
         }
 
-        let cx = min(max(0, w / 2), w - 1)
-        let cy = min(max(0, subH / 2), subH - 1)
-        let centerRaw = UInt16(littleEndian: base.advanced(by: (startY + cy) * bytesPerRow).loadUnaligned(fromByteOffset: cx * 2, as: UInt16.self))
+        let centerLum = readVisualLuma(x: w / 2, y: imgH / 2)
+        let toPct: (Float) -> Float = { ($0 / 255.0) * 100.0 }
 
-        var spotC: Float? = nil
+        var spotPct: Float? = nil
         if let tapDisplay = tapNormalized {
             let rawTap = displayToRaw(tapDisplay, mirror: alignment.mirrorThermal, rotationCW: alignment.thermalRotation)
             let tx = min(max(0, Int(rawTap.x * CGFloat(w))), w - 1)
-            let ty = min(max(0, Int(rawTap.y * CGFloat(subH))), subH - 1)
-            let sRaw = UInt16(littleEndian: base.advanced(by: (startY + ty) * bytesPerRow).loadUnaligned(fromByteOffset: tx * 2, as: UInt16.self))
-            spotC = toCelsius(sRaw)
+            let ty = min(max(0, Int(rawTap.y * CGFloat(imgH))), imgH - 1)
+            spotPct = toPct(readVisualLuma(x: tx, y: ty))
         }
 
-        let minPtDisplay = rawToDisplay(
-            CGPoint(x: CGFloat(minX) / CGFloat(w), y: CGFloat(minY) / CGFloat(subH)),
-            mirror: alignment.mirrorThermal,
-            rotationCW: alignment.thermalRotation
-        )
-        let maxPtDisplay = rawToDisplay(
-            CGPoint(x: CGFloat(maxX) / CGFloat(w), y: CGFloat(maxY) / CGFloat(subH)),
-            mirror: alignment.mirrorThermal,
-            rotationCW: alignment.thermalRotation
-        )
+        let diag = xthermDiagNote.isEmpty
+            ? "視覺即時追點模式（\(w)×\(h) 未含原始測溫資料，顯示相對熱度 %）"
+            : "視覺即時追點模式（\(xthermDiagNote)）"
 
         return TemperatureStats(
-            hasRadiometricData: true,
-            minTempC: minC,
-            maxTempC: maxC,
-            centerTempC: toCelsius(centerRaw),
-            spotTempC: spotC,
-            minPoint: minPtDisplay,
-            maxPoint: maxPtDisplay
+            hasLiveTracking: true,
+            hasRadiometricData: false,
+            minTempC: toPct(minLum),
+            maxTempC: toPct(maxLum),
+            centerTempC: toPct(centerLum),
+            spotTempC: spotPct,
+            minPoint: rawToDisplay(CGPoint(x: CGFloat(minX) / CGFloat(w), y: CGFloat(minY) / CGFloat(imgH)), mirror: alignment.mirrorThermal, rotationCW: alignment.thermalRotation),
+            maxPoint: rawToDisplay(CGPoint(x: CGFloat(maxX) / CGFloat(w), y: CGFloat(maxY) / CGFloat(imgH)), mirror: alignment.mirrorThermal, rotationCW: alignment.thermalRotation),
+            focusScore: fScore,
+            focusPeak: fPeak,
+            focusRatio: fRatio,
+            telemetrySummary: diag
         )
     }
+
+    // MARK: - High-Resolution Upscale (Lanczos + DDE Sharpening), Embossed MSX & Focus Peaking
 
     func renderComposite(
         thermalBuffer: CVPixelBuffer?,
@@ -190,40 +572,75 @@ final class ThermalProcessor {
         let canvas = CGRect(origin: .zero, size: outputSize)
         var result: CIImage?
 
-        // Prepare thermal CIImage (cropping top half if double-height radiometric frame)
         var thermalCI: CIImage?
+        var thermalGrayUpscaled: CIImage?
+
         if let tb = thermalBuffer {
             let w = CVPixelBufferGetWidth(tb)
             let h = CVPixelBufferGetHeight(tb)
+            let geom = classifyGeometry(width: w, height: h)
             var ci = CIImage(cvPixelBuffer: tb)
-            if abs(Double(h) / Double(w) - 1.5) < 0.05 {
-                // Core Image origin is bottom-left, so top visual half is y = h/2 ... h
-                ci = ci.cropped(to: CGRect(x: 0, y: CGFloat(h / 2), width: CGFloat(w), height: CGFloat(h / 2)))
-                ci = ci.transformed(by: CGAffineTransform(translationX: 0, y: -CGFloat(h / 2)))
+
+            switch geom {
+            case .tiny1c(let ih):
+                // Core Image origin is bottom-left: top half is y = h/2 ... h
+                ci = ci.cropped(to: CGRect(x: 0, y: CGFloat(h - ih), width: CGFloat(w), height: CGFloat(ih)))
+                ci = ci.transformed(by: CGAffineTransform(translationX: 0, y: -CGFloat(h - ih)))
+            case .xtherm(let ih):
+                // Core Image origin is bottom-left: the 4 metadata rows are at the bottom (y = 0 ..< 4),
+                // so the clean visual thermal image is y = 4 ... h!
+                let metaRows = CGFloat(h - ih)
+                ci = ci.cropped(to: CGRect(x: 0, y: metaRows, width: CGFloat(w), height: CGFloat(ih)))
+                ci = ci.transformed(by: CGAffineTransform(translationX: 0, y: -metaRows))
+            case .standard:
+                break
             }
+
             if alignment.mirrorThermal {
                 ci = ci.transformed(by: CGAffineTransform(scaleX: -1, y: 1).translatedBy(x: -ci.extent.width, y: 0))
             }
             let rot = ((alignment.thermalRotation % 360) + 360) % 360
             if rot != 0 {
-                // Negative angle = clockwise rotation in Core Image bottom-left coordinate space
                 let rad = -CGFloat(rot) * .pi / 180.0
                 ci = ci.transformed(by: CGAffineTransform(rotationAngle: rad))
                 ci = ci.transformed(by: CGAffineTransform(translationX: -ci.extent.origin.x, y: -ci.extent.origin.y))
             }
+
+            // High-quality Lanczos super-sampling upscale (256x192 -> 1280x960)
+            var upscaled = lanczosAspectFill(ci, into: canvas)
+
+            // Real-time Digital Detail Enhancement (noise reduction + unsharp mask)
+            if alignment.sharpenLevel > 0.02 {
+                upscaled = upscaled
+                    .clampedToExtent()
+                    .applyingFilter("CINoiseReduction", parameters: [
+                        "inputNoiseLevel": 0.015,
+                        "inputSharpness": 0.45
+                    ])
+                    .applyingFilter("CIUnsharpMask", parameters: [
+                        kCIInputRadiusKey: 1.8,
+                        kCIInputIntensityKey: CGFloat(alignment.sharpenLevel)
+                    ])
+                    .cropped(to: canvas)
+            }
+
+            thermalGrayUpscaled = upscaled
+
+            // Apply color palette LUT
+            var colored = upscaled
             if let cubeData = buildCube(for: palette),
                let filter = CIFilter(name: "CIColorCube") {
                 filter.setValue(16, forKey: "inputCubeDimension")
                 filter.setValue(cubeData, forKey: "inputCubeData")
-                filter.setValue(ci, forKey: kCIInputImageKey)
-                if let colored = filter.outputImage {
-                    ci = colored
+                filter.setValue(upscaled, forKey: kCIInputImageKey)
+                if let out = filter.outputImage {
+                    colored = out
                 }
             }
-            thermalCI = fitAspectFill(ci, into: canvas)
+            thermalCI = colored.cropped(to: canvas)
         }
 
-        // Prepare visible iPad camera CIImage with zoom/offset calibration
+        // Prepare visible iPad camera CIImage with expanded zoom/offset calibration
         var visibleCI: CIImage?
         if let vb = visibleBuffer {
             let ci = CIImage(cvPixelBuffer: vb)
@@ -254,9 +671,6 @@ final class ThermalProcessor {
             }
         case .msx:
             if let t = thermalCI, let v = visibleCI {
-                // True FLIR MSX-style embossed high-pass luminance detail via 3x3 emboss + HardLight blend.
-                // Flat regions map to neutral 0.5 gray (no color distortion); edges produce dark+light relief
-                // that stays crisp on both dark cold areas and bright white-hot hotspots.
                 let k = CGFloat(alignment.edgeIntensity) * 0.28
                 let weights: [CGFloat] = [
                     -k, -k,  0,
@@ -304,6 +718,27 @@ final class ThermalProcessor {
             }
         }
 
+        // Manual Focus Peaking Overlay (neon green highlights on sharp thermal edges)
+        if alignment.focusAssistEnabled, let baseImg = result, let tGray = thermalGrayUpscaled, mode != .visibleOnly {
+            let peaking = tGray
+                .clampedToExtent()
+                .applyingFilter("CIEdges", parameters: [kCIInputIntensityKey: 5.5])
+                // Subtract low-level noise floor so only truly sharp in-focus edges light up green
+                .applyingFilter("CIColorMatrix", parameters: [
+                    "inputRVector": CIVector(x: 0.0, y: 0.0, z: 0.0, w: 0.0),
+                    "inputGVector": CIVector(x: 1.4, y: 1.4, z: 1.4, w: 0.0),
+                    "inputBVector": CIVector(x: 0.2, y: 0.2, z: 0.2, w: 0.0),
+                    "inputAVector": CIVector(x: 1.4, y: 1.4, z: 1.4, w: 0.0),
+                    "inputBiasVector": CIVector(x: 0.0, y: -0.42, z: -0.1, w: -0.42)
+                ])
+                .applyingFilter("CIColorClamp", parameters: [
+                    "inputMinComponents": CIVector(x: 0, y: 0, z: 0, w: 0),
+                    "inputMaxComponents": CIVector(x: 0.15, y: 0.95, z: 0.25, w: 0.90)
+                ])
+                .cropped(to: canvas)
+            result = peaking.composited(over: baseImg).cropped(to: canvas)
+        }
+
         guard let finalCI = result,
               let cgImage = ciContext.createCGImage(finalCI, from: canvas) else {
             return nil
@@ -311,7 +746,7 @@ final class ThermalProcessor {
         return UIImage(cgImage: cgImage)
     }
 
-    /// Burns crosshair, temperature markers, and right-side color bar into a snapshot for inspection reports.
+    /// Burns crosshair, live temperature/hotspot markers, and sleek top-right horizontal color bar into snapshot.
     static func renderSnapshotWithHUD(
         baseImage: UIImage,
         stats: TemperatureStats,
@@ -325,10 +760,9 @@ final class ThermalProcessor {
             let cg = ctx.cgContext
             baseImage.draw(in: CGRect(origin: .zero, size: size))
 
-            // Crosshair
             let cx = size.width / 2
             let cy = size.height / 2
-            cg.setStrokeColor(UIColor.white.withAlphaComponent(0.85).cgColor)
+            cg.setStrokeColor(UIColor.white.withAlphaComponent(0.9).cgColor)
             cg.setLineWidth(2.5)
             cg.move(to: CGPoint(x: cx - 16, y: cy))
             cg.addLine(to: CGPoint(x: cx + 16, y: cy))
@@ -360,23 +794,23 @@ final class ThermalProcessor {
                 ns.draw(at: CGPoint(x: box.minX + 8, y: box.minY + 4), withAttributes: attrs)
             }
 
-            if stats.hasRadiometricData {
-                drawTag(String(format: "%.1f°C", stats.centerTempC), at: CGPoint(x: cx, y: cy), color: .white, circle: false)
+            if stats.hasLiveTracking {
+                drawTag(stats.formatValue(stats.centerTempC), at: CGPoint(x: cx, y: cy), color: .white, circle: false)
                 drawTag(
-                    String(format: "MAX %.1f°C", stats.maxTempC),
+                    "MAX " + stats.formatValue(stats.maxTempC),
                     at: CGPoint(x: stats.maxPoint.x * size.width, y: stats.maxPoint.y * size.height),
                     color: .systemRed,
                     circle: true
                 )
                 drawTag(
-                    String(format: "MIN %.1f°C", stats.minTempC),
+                    "MIN " + stats.formatValue(stats.minTempC),
                     at: CGPoint(x: stats.minPoint.x * size.width, y: stats.minPoint.y * size.height),
                     color: .cyan,
                     circle: true
                 )
                 if let tap = tapPoint, let spotC = stats.spotTempC {
                     drawTag(
-                        String(format: "%.1f°C", spotC),
+                        stats.formatValue(spotC),
                         at: CGPoint(x: tap.x * size.width, y: tap.y * size.height),
                         color: .systemYellow,
                         circle: true
@@ -384,29 +818,55 @@ final class ThermalProcessor {
                 }
             }
 
-            // Right-side vertical palette scale bar (when thermal is shown)
+            // Sleek horizontal top-right palette scale bar (does not compress main scene)
             if mode != .visibleOnly {
-                let barRect = CGRect(x: size.width - 36, y: size.height * 0.22, width: 16, height: size.height * 0.56)
-                let stops = palette.colorStops.reversed()
+                let pillRect = CGRect(x: size.width - 340, y: 20, width: 320, height: 38)
+                UIColor.black.withAlphaComponent(0.68).setFill()
+                UIBezierPath(roundedRect: pillRect, cornerRadius: 19).fill()
+
+                let barRect = CGRect(x: pillRect.minX + 86, y: pillRect.midY - 7, width: 148, height: 14)
+                let stops = palette.colorStops
                 let cgColors = stops.map { UIColor(red: CGFloat($0.1), green: CGFloat($0.2), blue: CGFloat($0.3), alpha: 1).cgColor } as CFArray
-                let locations: [CGFloat] = stops.map { CGFloat(1.0 - $0.0) }
+                let locations: [CGFloat] = stops.map { CGFloat($0.0) }
                 if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: cgColors, locations: locations) {
                     cg.saveGState()
-                    UIBezierPath(roundedRect: barRect, cornerRadius: 6).addClip()
-                    cg.drawLinearGradient(grad, start: CGPoint(x: barRect.midX, y: barRect.minY), end: CGPoint(x: barRect.midX, y: barRect.maxY), options: [])
+                    UIBezierPath(roundedRect: barRect, cornerRadius: 7).addClip()
+                    cg.drawLinearGradient(grad, start: CGPoint(x: barRect.minX, y: barRect.midY), end: CGPoint(x: barRect.maxX, y: barRect.midY), options: [])
                     cg.restoreGState()
                 }
-                UIColor.white.withAlphaComponent(0.6).setStroke()
-                let border = UIBezierPath(roundedRect: barRect, cornerRadius: 6)
-                border.lineWidth = 1.5
+                UIColor.white.withAlphaComponent(0.55).setStroke()
+                let border = UIBezierPath(roundedRect: barRect, cornerRadius: 7)
+                border.lineWidth = 1.2
                 border.stroke()
 
-                if stats.hasRadiometricData {
-                    drawTag(String(format: "%.1f°", stats.maxTempC), at: CGPoint(x: barRect.midX - 18, y: barRect.minY - 8), color: .orange, circle: false)
-                    drawTag(String(format: "%.1f°", stats.minTempC), at: CGPoint(x: barRect.midX - 18, y: barRect.maxY + 34), color: .cyan, circle: false)
-                }
+                let minStr = (stats.hasLiveTracking ? stats.formatCompact(stats.minTempC) : "低") as NSString
+                let maxStr = (stats.hasLiveTracking ? stats.formatCompact(stats.maxTempC) : "高") as NSString
+                minStr.draw(at: CGPoint(x: pillRect.minX + 14, y: pillRect.midY - 10), withAttributes: [
+                    .font: UIFont.monospacedDigitSystemFont(ofSize: 17, weight: .bold),
+                    .foregroundColor: UIColor.cyan
+                ])
+                maxStr.draw(at: CGPoint(x: barRect.maxX + 10, y: pillRect.midY - 10), withAttributes: [
+                    .font: UIFont.monospacedDigitSystemFont(ofSize: 17, weight: .bold),
+                    .foregroundColor: UIColor.systemOrange
+                ])
             }
         }
+    }
+
+    private func lanczosAspectFill(_ image: CIImage, into target: CGRect) -> CIImage {
+        let src = image.extent
+        guard src.width > 0, src.height > 0 else { return image }
+        let scale = max(target.width / src.width, target.height / src.height)
+        let scaled = image.applyingFilter("CILanczosScaleTransform", parameters: [
+            kCIInputScaleKey: scale,
+            kCIInputAspectRatioKey: 1.0
+        ])
+        let sExt = scaled.extent
+        let dx = target.midX - sExt.midX
+        let dy = target.midY - sExt.midY
+        return scaled
+            .transformed(by: CGAffineTransform(translationX: dx, y: dy))
+            .cropped(to: target)
     }
 
     private func fitAspectFill(_ image: CIImage, into target: CGRect) -> CIImage {
