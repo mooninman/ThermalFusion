@@ -94,7 +94,8 @@ final class ThermalProcessor {
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
-        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else {
+        guard !CVPixelBufferIsPlanar(pixelBuffer),
+              let base = CVPixelBufferGetBaseAddress(pixelBuffer) else {
             return TemperatureStats(hasRadiometricData: false)
         }
         let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
@@ -102,9 +103,8 @@ final class ThermalProcessor {
         // InfiRay UVC usually arrives as 2-byte/pixel YUY2/422YpCbCr8 or 16-bit format
         let isTwoBytesPerPixel = (pixelFmt == kCVPixelFormatType_422YpCbCr8 ||
                                   pixelFmt == kCVPixelFormatType_422YpCbCr8_yuvs ||
-                                  pixelFmt == kCVPixelFormatType_16Gray ||
-                                  bytesPerRow >= w * 2)
-        guard isTwoBytesPerPixel else {
+                                  pixelFmt == kCVPixelFormatType_16Gray)
+        guard isTwoBytesPerPixel, bytesPerRow >= w * 2 else {
             return TemperatureStats(hasRadiometricData: false)
         }
 
@@ -117,9 +117,9 @@ final class ThermalProcessor {
 
         let step = 2
         for y in stride(from: 0, to: subH, by: step) {
-            let rowPtr = base.advanced(by: (startY + y) * bytesPerRow).assumingMemoryBound(to: UInt16.self)
+            let rowBase = base.advanced(by: (startY + y) * bytesPerRow)
             for x in stride(from: 0, to: w, by: step) {
-                let raw = UInt16(littleEndian: rowPtr[x])
+                let raw = UInt16(littleEndian: rowBase.loadUnaligned(fromByteOffset: x * 2, as: UInt16.self))
                 if raw == 0 || raw == .max { continue }
                 if raw < minRaw { minRaw = raw; minX = x; minY = y }
                 if raw > maxRaw { maxRaw = raw; maxX = x; maxY = y }
@@ -139,13 +139,13 @@ final class ThermalProcessor {
 
         let cx = min(max(0, w / 2), w - 1)
         let cy = min(max(0, subH / 2), subH - 1)
-        let centerRaw = UInt16(littleEndian: base.advanced(by: (startY + cy) * bytesPerRow).assumingMemoryBound(to: UInt16.self)[cx])
+        let centerRaw = UInt16(littleEndian: base.advanced(by: (startY + cy) * bytesPerRow).loadUnaligned(fromByteOffset: cx * 2, as: UInt16.self))
 
         var spotC: Float? = nil
         if let tap = tapNormalized {
             let tx = min(max(0, Int(tap.x * CGFloat(w))), w - 1)
             let ty = min(max(0, Int(tap.y * CGFloat(subH))), subH - 1)
-            let sRaw = UInt16(littleEndian: base.advanced(by: (startY + ty) * bytesPerRow).assumingMemoryBound(to: UInt16.self)[tx])
+            let sRaw = UInt16(littleEndian: base.advanced(by: (startY + ty) * bytesPerRow).loadUnaligned(fromByteOffset: tx * 2, as: UInt16.self))
             spotC = toCelsius(sRaw)
         }
 
