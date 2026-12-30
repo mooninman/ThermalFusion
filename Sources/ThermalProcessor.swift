@@ -6,44 +6,11 @@ final class ThermalProcessor {
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private var cubeCache: [ThermalPalette: Data] = [:]
 
-    /// Converts an RGB color stop list into a 3D CIColorCube (dim=16) mapping luminance -> palette color.
+    /// Converts palette color stops into a 3D CIColorCube (dim=16) mapping luminance -> palette color.
     private func buildCube(for palette: ThermalPalette) -> Data? {
+        if palette == .original { return nil }
         if let cached = cubeCache[palette] { return cached }
-        let stops: [(Float, Float, Float, Float)]
-        switch palette {
-        case .ironbow:
-            stops = [
-                (0.00, 0.00, 0.00, 0.12),
-                (0.20, 0.25, 0.00, 0.45),
-                (0.45, 0.72, 0.05, 0.42),
-                (0.70, 0.96, 0.45, 0.05),
-                (0.88, 1.00, 0.85, 0.15),
-                (1.00, 1.00, 1.00, 0.96)
-            ]
-        case .rainbow:
-            stops = [
-                (0.00, 0.00, 0.00, 0.55),
-                (0.20, 0.00, 0.40, 1.00),
-                (0.40, 0.00, 0.95, 0.85),
-                (0.60, 0.15, 0.95, 0.15),
-                (0.80, 1.00, 0.90, 0.00),
-                (1.00, 1.00, 0.10, 0.05)
-            ]
-        case .whiteHot:
-            stops = [(0.0, 0.0, 0.0, 0.0), (1.0, 1.0, 1.0, 1.0)]
-        case .blackHot:
-            stops = [(0.0, 1.0, 1.0, 1.0), (1.0, 0.0, 0.0, 0.0)]
-        case .lava:
-            stops = [
-                (0.00, 0.00, 0.00, 0.00),
-                (0.30, 0.45, 0.00, 0.00),
-                (0.60, 0.95, 0.25, 0.00),
-                (0.85, 1.00, 0.75, 0.05),
-                (1.00, 1.00, 1.00, 0.90)
-            ]
-        case .original:
-            return nil
-        }
+        let stops = palette.colorStops
 
         func sample(_ t: Float) -> (Float, Float, Float) {
             for i in 0..<(stops.count - 1) {
@@ -82,11 +49,53 @@ final class ThermalProcessor {
         return data
     }
 
+    // MARK: - Coordinate transforms between raw sensor (top-left) and rotated/mirrored display (top-left)
+
+    private func rawToDisplay(_ pt: CGPoint, mirror: Bool, rotationCW: Int) -> CGPoint {
+        var u = mirror ? (1.0 - pt.x) : pt.x
+        var v = pt.y
+        let rot = ((rotationCW % 360) + 360) % 360
+        switch rot {
+        case 90:
+            (u, v) = (1.0 - v, u)
+        case 180:
+            (u, v) = (1.0 - u, 1.0 - v)
+        case 270:
+            (u, v) = (v, 1.0 - u)
+        default:
+            break
+        }
+        return CGPoint(x: min(max(0, u), 1), y: min(max(0, v), 1))
+    }
+
+    private func displayToRaw(_ pt: CGPoint, mirror: Bool, rotationCW: Int) -> CGPoint {
+        var u = pt.x
+        var v = pt.y
+        let rot = ((rotationCW % 360) + 360) % 360
+        switch rot {
+        case 90:
+            (u, v) = (v, 1.0 - u)
+        case 180:
+            (u, v) = (1.0 - u, 1.0 - v)
+        case 270:
+            (u, v) = (1.0 - v, u)
+        default:
+            break
+        }
+        if mirror {
+            u = 1.0 - u
+        }
+        return CGPoint(x: min(max(0, u), 1), y: min(max(0, v), 1))
+    }
+
     /// Detects InfiRay double-height frame (e.g. 256x384 -> top 256x192 image, bottom 256x192 uint16 temp map).
-    func extractTemperatureStats(from pixelBuffer: CVPixelBuffer, tapNormalized: CGPoint?) -> TemperatureStats {
+    func extractTemperatureStats(
+        from pixelBuffer: CVPixelBuffer,
+        tapNormalized: CGPoint?,
+        alignment: AlignmentSnapshot
+    ) -> TemperatureStats {
         let w = CVPixelBufferGetWidth(pixelBuffer)
         let h = CVPixelBufferGetHeight(pixelBuffer)
-        // Check 1.5x height aspect ratio (e.g. 256x384 or 384x576)
         guard w > 0, h > 0, abs(Double(h) / Double(w) - 1.5) < 0.05 else {
             return TemperatureStats(hasRadiometricData: false)
         }
@@ -100,7 +109,6 @@ final class ThermalProcessor {
         }
         let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
         let pixelFmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
-        // InfiRay UVC usually arrives as 2-byte/pixel YUY2/422YpCbCr8 or 16-bit format
         let isTwoBytesPerPixel = (pixelFmt == kCVPixelFormatType_422YpCbCr8 ||
                                   pixelFmt == kCVPixelFormatType_422YpCbCr8_yuvs ||
                                   pixelFmt == kCVPixelFormatType_16Gray)
@@ -132,7 +140,6 @@ final class ThermalProcessor {
 
         let minC = toCelsius(minRaw)
         let maxC = toCelsius(maxRaw)
-        // Sanity check: real thermal temperatures fall roughly within -40°C ... 600°C
         guard minRaw < maxRaw, minC > -60, maxC < 700 else {
             return TemperatureStats(hasRadiometricData: false)
         }
@@ -142,12 +149,24 @@ final class ThermalProcessor {
         let centerRaw = UInt16(littleEndian: base.advanced(by: (startY + cy) * bytesPerRow).loadUnaligned(fromByteOffset: cx * 2, as: UInt16.self))
 
         var spotC: Float? = nil
-        if let tap = tapNormalized {
-            let tx = min(max(0, Int(tap.x * CGFloat(w))), w - 1)
-            let ty = min(max(0, Int(tap.y * CGFloat(subH))), subH - 1)
+        if let tapDisplay = tapNormalized {
+            let rawTap = displayToRaw(tapDisplay, mirror: alignment.mirrorThermal, rotationCW: alignment.thermalRotation)
+            let tx = min(max(0, Int(rawTap.x * CGFloat(w))), w - 1)
+            let ty = min(max(0, Int(rawTap.y * CGFloat(subH))), subH - 1)
             let sRaw = UInt16(littleEndian: base.advanced(by: (startY + ty) * bytesPerRow).loadUnaligned(fromByteOffset: tx * 2, as: UInt16.self))
             spotC = toCelsius(sRaw)
         }
+
+        let minPtDisplay = rawToDisplay(
+            CGPoint(x: CGFloat(minX) / CGFloat(w), y: CGFloat(minY) / CGFloat(subH)),
+            mirror: alignment.mirrorThermal,
+            rotationCW: alignment.thermalRotation
+        )
+        let maxPtDisplay = rawToDisplay(
+            CGPoint(x: CGFloat(maxX) / CGFloat(w), y: CGFloat(maxY) / CGFloat(subH)),
+            mirror: alignment.mirrorThermal,
+            rotationCW: alignment.thermalRotation
+        )
 
         return TemperatureStats(
             hasRadiometricData: true,
@@ -155,8 +174,8 @@ final class ThermalProcessor {
             maxTempC: maxC,
             centerTempC: toCelsius(centerRaw),
             spotTempC: spotC,
-            minPoint: CGPoint(x: CGFloat(minX) / CGFloat(w), y: CGFloat(minY) / CGFloat(subH)),
-            maxPoint: CGPoint(x: CGFloat(maxX) / CGFloat(w), y: CGFloat(maxY) / CGFloat(subH))
+            minPoint: minPtDisplay,
+            maxPoint: maxPtDisplay
         )
     }
 
@@ -165,7 +184,7 @@ final class ThermalProcessor {
         visibleBuffer: CVPixelBuffer?,
         palette: ThermalPalette,
         mode: FusionMode,
-        alignment: AlignmentSettings,
+        alignment: AlignmentSnapshot,
         outputSize: CGSize = CGSize(width: 1280, height: 960)
     ) -> UIImage? {
         let canvas = CGRect(origin: .zero, size: outputSize)
@@ -178,19 +197,20 @@ final class ThermalProcessor {
             let h = CVPixelBufferGetHeight(tb)
             var ci = CIImage(cvPixelBuffer: tb)
             if abs(Double(h) / Double(w) - 1.5) < 0.05 {
-                // In Core Image origin is bottom-left, so top half is y = h/2 ... h
+                // Core Image origin is bottom-left, so top visual half is y = h/2 ... h
                 ci = ci.cropped(to: CGRect(x: 0, y: CGFloat(h / 2), width: CGFloat(w), height: CGFloat(h / 2)))
                 ci = ci.transformed(by: CGAffineTransform(translationX: 0, y: -CGFloat(h / 2)))
             }
             if alignment.mirrorThermal {
                 ci = ci.transformed(by: CGAffineTransform(scaleX: -1, y: 1).translatedBy(x: -ci.extent.width, y: 0))
             }
-            if alignment.thermalRotation != 0 {
-                let rad = CGFloat(alignment.thermalRotation) * .pi / 180.0
+            let rot = ((alignment.thermalRotation % 360) + 360) % 360
+            if rot != 0 {
+                // Negative angle = clockwise rotation in Core Image bottom-left coordinate space
+                let rad = -CGFloat(rot) * .pi / 180.0
                 ci = ci.transformed(by: CGAffineTransform(rotationAngle: rad))
                 ci = ci.transformed(by: CGAffineTransform(translationX: -ci.extent.origin.x, y: -ci.extent.origin.y))
             }
-            // Apply color palette LUT
             if let cubeData = buildCube(for: palette),
                let filter = CIFilter(name: "CIColorCube") {
                 filter.setValue(16, forKey: "inputCubeDimension")
@@ -206,7 +226,7 @@ final class ThermalProcessor {
         // Prepare visible iPad camera CIImage with zoom/offset calibration
         var visibleCI: CIImage?
         if let vb = visibleBuffer {
-            var ci = CIImage(cvPixelBuffer: vb)
+            let ci = CIImage(cvPixelBuffer: vb)
             let base = fitAspectFill(ci, into: canvas)
             let scale = CGFloat(alignment.visibleScale)
             let dx = CGFloat(alignment.offsetX)
@@ -225,40 +245,58 @@ final class ThermalProcessor {
             result = visibleCI ?? thermalCI
         case .blend:
             if let t = thermalCI, let v = visibleCI {
-                let tAlpha = t.applyingFilter("CIColorMatrix", parameters: [
-                    "inputAVector": CIVector(x: 0, y: 0, z: 0, w: CGFloat(alignment.blendOpacity))
-                ])
-                result = tAlpha.composited(over: v).cropped(to: canvas)
+                result = t.applyingFilter("CIDissolveTransition", parameters: [
+                    kCIInputTargetImageKey: v,
+                    kCIInputTimeKey: CGFloat(1.0 - alignment.blendOpacity)
+                ]).cropped(to: canvas)
             } else {
                 result = thermalCI ?? visibleCI
             }
         case .msx:
             if let t = thermalCI, let v = visibleCI {
-                // FLIR MSX-style crisp edge extraction from visible camera overlaid onto thermal
-                let edges = v
+                // True FLIR MSX-style embossed high-pass luminance detail via 3x3 emboss + HardLight blend.
+                // Flat regions map to neutral 0.5 gray (no color distortion); edges produce dark+light relief
+                // that stays crisp on both dark cold areas and bright white-hot hotspots.
+                let k = CGFloat(alignment.edgeIntensity) * 0.28
+                let weights: [CGFloat] = [
+                    -k, -k,  0,
+                    -k,  0,  k,
+                     0,  k,  k
+                ]
+                let gray = v
                     .applyingFilter("CIColorControls", parameters: [
                         kCIInputSaturationKey: 0.0,
-                        kCIInputContrastKey: 1.6
+                        kCIInputContrastKey: 1.25
                     ])
-                    .applyingFilter("CIEdges", parameters: [
-                        kCIInputIntensityKey: CGFloat(alignment.edgeIntensity)
+                    .clampedToExtent()
+                    .applyingFilter("CIGaussianBlur", parameters: [
+                        kCIInputRadiusKey: 0.65
                     ])
-                    .applyingFilter("CIColorMatrix", parameters: [
-                        "inputRVector": CIVector(x: 1, y: 1, z: 1, w: 0),
-                        "inputGVector": CIVector(x: 1, y: 1, z: 1, w: 0),
-                        "inputBVector": CIVector(x: 1, y: 1, z: 1, w: 0),
-                        "inputAVector": CIVector(x: 0.5, y: 0.5, z: 0.5, w: 0)
+                    .applyingFilter("CIConvolution3X3", parameters: [
+                        "inputWeights": CIVector(values: weights, count: 9),
+                        "inputBias": 0.5
                     ])
-                    .applyingFilter("CIColorMatrix", parameters: [
-                        "inputAVector": CIVector(x: 0, y: 0, z: 0, w: CGFloat(alignment.edgeOpacity))
-                    ])
-                result = edges.composited(over: t).cropped(to: canvas)
+                    .cropped(to: canvas)
+
+                let hardLit = gray.applyingFilter("CIHardLightBlendMode", parameters: [
+                    kCIInputBackgroundImageKey: t
+                ]).cropped(to: canvas)
+
+                result = t.applyingFilter("CIDissolveTransition", parameters: [
+                    kCIInputTargetImageKey: hardLit,
+                    kCIInputTimeKey: CGFloat(alignment.edgeOpacity)
+                ]).cropped(to: canvas)
             } else {
                 result = thermalCI ?? visibleCI
             }
         case .pip:
             if let t = thermalCI, let v = visibleCI {
-                let pipRect = CGRect(x: canvas.width * 0.66, y: canvas.height * 0.66, width: canvas.width * 0.30, height: canvas.height * 0.30)
+                let pipRect = CGRect(
+                    x: canvas.width * 0.66,
+                    y: canvas.height * 0.66,
+                    width: canvas.width * 0.30,
+                    height: canvas.height * 0.30
+                )
                 let scaledV = fitAspectFill(v, into: pipRect)
                 result = scaledV.composited(over: t).cropped(to: canvas)
             } else {
@@ -271,6 +309,104 @@ final class ThermalProcessor {
             return nil
         }
         return UIImage(cgImage: cgImage)
+    }
+
+    /// Burns crosshair, temperature markers, and right-side color bar into a snapshot for inspection reports.
+    static func renderSnapshotWithHUD(
+        baseImage: UIImage,
+        stats: TemperatureStats,
+        tapPoint: CGPoint?,
+        palette: ThermalPalette,
+        mode: FusionMode
+    ) -> UIImage {
+        let size = baseImage.size
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { ctx in
+            let cg = ctx.cgContext
+            baseImage.draw(in: CGRect(origin: .zero, size: size))
+
+            // Crosshair
+            let cx = size.width / 2
+            let cy = size.height / 2
+            cg.setStrokeColor(UIColor.white.withAlphaComponent(0.85).cgColor)
+            cg.setLineWidth(2.5)
+            cg.move(to: CGPoint(x: cx - 16, y: cy))
+            cg.addLine(to: CGPoint(x: cx + 16, y: cy))
+            cg.move(to: CGPoint(x: cx, y: cy - 16))
+            cg.addLine(to: CGPoint(x: cx, y: cy + 16))
+            cg.strokePath()
+
+            func drawTag(_ text: String, at pt: CGPoint, color: UIColor, circle: Bool) {
+                if circle {
+                    cg.setStrokeColor(color.cgColor)
+                    cg.setLineWidth(3)
+                    cg.strokeEllipse(in: CGRect(x: pt.x - 10, y: pt.y - 10, width: 20, height: 20))
+                }
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.monospacedDigitSystemFont(ofSize: 20, weight: .bold),
+                    .foregroundColor: color
+                ]
+                let ns = text as NSString
+                let textSize = ns.size(withAttributes: attrs)
+                let box = CGRect(
+                    x: min(max(8, pt.x - textSize.width / 2 - 8), size.width - textSize.width - 24),
+                    y: min(max(8, pt.y + (circle ? 14 : -textSize.height - 22)), size.height - textSize.height - 16),
+                    width: textSize.width + 16,
+                    height: textSize.height + 8
+                )
+                let path = UIBezierPath(roundedRect: box, cornerRadius: 8)
+                UIColor.black.withAlphaComponent(0.72).setFill()
+                path.fill()
+                ns.draw(at: CGPoint(x: box.minX + 8, y: box.minY + 4), withAttributes: attrs)
+            }
+
+            if stats.hasRadiometricData {
+                drawTag(String(format: "%.1f°C", stats.centerTempC), at: CGPoint(x: cx, y: cy), color: .white, circle: false)
+                drawTag(
+                    String(format: "MAX %.1f°C", stats.maxTempC),
+                    at: CGPoint(x: stats.maxPoint.x * size.width, y: stats.maxPoint.y * size.height),
+                    color: .systemRed,
+                    circle: true
+                )
+                drawTag(
+                    String(format: "MIN %.1f°C", stats.minTempC),
+                    at: CGPoint(x: stats.minPoint.x * size.width, y: stats.minPoint.y * size.height),
+                    color: .cyan,
+                    circle: true
+                )
+                if let tap = tapPoint, let spotC = stats.spotTempC {
+                    drawTag(
+                        String(format: "%.1f°C", spotC),
+                        at: CGPoint(x: tap.x * size.width, y: tap.y * size.height),
+                        color: .systemYellow,
+                        circle: true
+                    )
+                }
+            }
+
+            // Right-side vertical palette scale bar (when thermal is shown)
+            if mode != .visibleOnly {
+                let barRect = CGRect(x: size.width - 36, y: size.height * 0.22, width: 16, height: size.height * 0.56)
+                let stops = palette.colorStops.reversed()
+                let cgColors = stops.map { UIColor(red: CGFloat($0.1), green: CGFloat($0.2), blue: CGFloat($0.3), alpha: 1).cgColor } as CFArray
+                let locations: [CGFloat] = stops.map { CGFloat(1.0 - $0.0) }
+                if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: cgColors, locations: locations) {
+                    cg.saveGState()
+                    UIBezierPath(roundedRect: barRect, cornerRadius: 6).addClip()
+                    cg.drawLinearGradient(grad, start: CGPoint(x: barRect.midX, y: barRect.minY), end: CGPoint(x: barRect.midX, y: barRect.maxY), options: [])
+                    cg.restoreGState()
+                }
+                UIColor.white.withAlphaComponent(0.6).setStroke()
+                let border = UIBezierPath(roundedRect: barRect, cornerRadius: 6)
+                border.lineWidth = 1.5
+                border.stroke()
+
+                if stats.hasRadiometricData {
+                    drawTag(String(format: "%.1f°", stats.maxTempC), at: CGPoint(x: barRect.midX - 18, y: barRect.minY - 8), color: .orange, circle: false)
+                    drawTag(String(format: "%.1f°", stats.minTempC), at: CGPoint(x: barRect.midX - 18, y: barRect.maxY + 34), color: .cyan, circle: false)
+                }
+            }
+        }
     }
 
     private func fitAspectFill(_ image: CIImage, into target: CGRect) -> CIImage {
